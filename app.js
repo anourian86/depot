@@ -69,10 +69,66 @@
   const keyGet = () => idb('readonly', (st) => st.get('key')).catch(() => null);
   const keySet = (k) => idb('readwrite', (st) => st.put(k, 'key')).catch(() => null);
   const keyDel = () => idb('readwrite', (st) => st.delete('key')).catch(() => null);
-  async function deriveKey(pass) {
+  async function deriveRaw(pass) {
     const k = await (await fetch('key.json', { cache: 'no-cache' })).json();
-    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
-    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64(k.salt), iterations: k.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveBits']);
+    return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: b64(k.salt), iterations: k.iter, hash: 'SHA-256' }, base, 256));
+  }
+  const rawToKey = (raw) => crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
+  async function deriveKey(pass) { return rawToKey(await deriveRaw(pass)); }
+
+  // ---------- fingerprint / face unlock (WebAuthn) ----------
+  // 'prf' mode: the data key is stored only encrypted with a secret that the phone's
+  // fingerprint sensor releases. 'gate' mode (older phones without PRF): the key stays
+  // on the phone as before, but the app asks for the fingerprint before opening.
+  const bioGet = () => idb('readonly', (st) => st.get('bio')).catch(() => null);
+  const bioSet = (v) => idb('readwrite', (st) => st.put(v, 'bio')).catch(() => null);
+  const bioDel = () => idb('readwrite', (st) => st.delete('bio')).catch(() => null);
+  const rnd = (n) => crypto.getRandomValues(new Uint8Array(n));
+  async function bioAvailable() {
+    try { return !!(window.PublicKeyCredential && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch (e) { return false; }
+  }
+  async function bioAssert(id, salt) {
+    const a = await navigator.credentials.get({ publicKey: {
+      challenge: rnd(32), allowCredentials: [{ type: 'public-key', id }], userVerification: 'required', timeout: 60000,
+      extensions: salt ? { prf: { eval: { first: salt } } } : {} } });
+    const r = a.getClientExtensionResults && a.getClientExtensionResults();
+    return r && r.prf && r.prf.results && r.prf.results.first ? new Uint8Array(r.prf.results.first) : null;
+  }
+  async function bioSetup(raw) {
+    const salt = rnd(32);
+    const cred = await navigator.credentials.create({ publicKey: {
+      rp: { name: 'Depot' }, user: { id: rnd(16), name: 'depot', displayName: 'Depot' }, challenge: rnd(32),
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' },
+      timeout: 60000, extensions: { prf: { eval: { first: salt } } } } });
+    const id = new Uint8Array(cred.rawId);
+    const ext = cred.getClientExtensionResults ? cred.getClientExtensionResults() : {};
+    let secret = ext.prf && ext.prf.results && ext.prf.results.first ? new Uint8Array(ext.prf.results.first) : null;
+    if (!secret && ext.prf && ext.prf.enabled) secret = await bioAssert(id, salt);
+    if (secret) {
+      const wk = await crypto.subtle.importKey('raw', secret.slice(0, 32), { name: 'AES-GCM' }, false, ['encrypt']);
+      const iv = rnd(12);
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wk, raw));
+      await keyDel();
+      await bioSet({ mode: 'prf', id, salt, iv, ct });
+    } else {
+      await keySet(await rawToKey(raw));
+      await bioSet({ mode: 'gate', id });
+    }
+  }
+  async function bioUnlock(rec) {
+    if (rec.mode === 'prf') {
+      const secret = await bioAssert(rec.id, rec.salt);
+      if (!secret) throw new Error('noprf');
+      const wk = await crypto.subtle.importKey('raw', secret.slice(0, 32), { name: 'AES-GCM' }, false, ['decrypt']);
+      const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rec.iv }, wk, rec.ct));
+      return rawToKey(raw);
+    }
+    await bioAssert(rec.id, null);
+    const k = await keyGet();
+    if (!k) throw new Error('nokey');
+    return k;
   }
   async function loadData(key) {
     const env = await (await fetch('data.enc', { cache: 'no-cache' })).json();
@@ -275,7 +331,10 @@
       h('button', { type: 'button', onclick: () => { menu.classList.add('hidden'); reload(); } }, t('mn.reload')),
       S.installEvt ? h('button', { type: 'button', onclick: async () => { menu.classList.add('hidden'); S.installEvt.prompt(); S.installEvt = null; } }, t('mn.install')) : null,
       h('button', { type: 'button', onclick: () => { menu.classList.add('hidden'); location.hash = '#/about'; } }, t('mn.about')),
-      h('button', { type: 'button', onclick: async () => { await keyDel(); S.key = null; S.data = null; location.hash = '#/'; renderLock(); } }, t('mn.lock')));
+      h('button', { type: 'button', onclick: async () => {
+        const rec = await bioGet(); S.key = null; S.data = null; location.hash = '#/';
+        if (rec) renderBioLock(rec, ''); else { await keyDel(); renderLock(); } } }, t('mn.lock')),
+      h('button', { type: 'button', onclick: async () => { await bioDel(); await keyDel(); S.key = null; S.data = null; location.hash = '#/'; renderLock(); } }, t('mn.forget')));
     return h('header', { class: 'top' }, h('div', { class: 'wrap' },
       h('a', { class: 'brand', href: '#/' }, h('img', { src: 'icons/icon-192.png', alt: '' }), h('span', null, t('app.title'))),
       langBtns(),
@@ -316,6 +375,9 @@
     document.documentElement.dir = S.lang === 'fa' ? 'rtl' : 'ltr';
     const inp = h('input', { type: 'password', autocomplete: 'current-password', placeholder: t('lk.pass'), 'aria-label': t('lk.pass') });
     const rem = h('input', { type: 'checkbox', checked: true });
+    const bio = h('input', { type: 'checkbox', checked: true });
+    const bioRow = h('label', { class: 'hidden' }, bio, t('bio.use'));
+    bioAvailable().then((ok) => { if (ok) bioRow.classList.remove('hidden'); });
     const err = h('p', { class: 'err', role: 'alert' }, msg || '');
     const btn = h('button', { type: 'submit', class: 'btn block' }, t('lk.open'));
     const form = h('form', { onsubmit: async (e) => {
@@ -323,19 +385,47 @@
       if (!inp.value) return;
       btn.disabled = true; err.textContent = t('lk.wait');
       try {
-        const key = await deriveKey(inp.value.trim());
+        const raw = await deriveRaw(inp.value.trim());
+        const key = await rawToKey(raw);
         let data;
         try { data = await loadData(key); } catch (e2) { err.textContent = e2 instanceof DOMException || e2.name === 'OperationError' ? t('lk.wrong') : t('lk.offline'); btn.disabled = false; return; }
         S.key = key; S.data = data;
-        if (rem.checked) await keySet(key);
+        let bioDone = false;
+        if (!bioRow.classList.contains('hidden') && bio.checked) {
+          try { await bioSetup(raw); bioDone = true; } catch (e4) { bioDone = false; }
+        }
+        if (!bioDone && rem.checked) await keySet(key);
         start();
       } catch (e3) { err.textContent = t('lk.offline'); btn.disabled = false; }
-    } }, inp, h('label', null, rem, t('lk.remember')), btn, err);
+    } }, inp, h('label', null, rem, t('lk.remember')), bioRow, btn, err);
     app.replaceChildren(h('div', { class: 'wrap' }, h('div', { class: 'lock' },
       h('div', { class: 'row', style: null }, langBtns()),
       h('img', { src: 'icons/icon-192.png', alt: '' }), h('h1', null, t('app.title')), h('p', { class: 'muted' }, t('lk.text')), form,
       installBox())));
     setTimeout(() => inp.focus(), 50);
+  }
+
+  function renderBioLock(rec, msg) {
+    document.documentElement.dir = S.lang === 'fa' ? 'rtl' : 'ltr';
+    const err = h('p', { class: 'err', role: 'alert' }, msg || '');
+    const go = async () => {
+      btn.disabled = true; err.textContent = '';
+      try {
+        const key = await bioUnlock(rec);
+        S.key = key; S.data = await loadData(key); start();
+      } catch (e) {
+        btn.disabled = false;
+        err.textContent = e && e.name === 'OperationError' ? t('bio.broken') : (e && e.name === 'TypeError' ? t('lk.offline') : t('bio.fail'));
+      }
+    };
+    const btn = h('button', { type: 'button', class: 'btn block', onclick: go }, t('bio.open'));
+    app.replaceChildren(h('div', { class: 'wrap' }, h('div', { class: 'lock' },
+      h('div', { class: 'row', style: null }, langBtns()),
+      h('img', { src: 'icons/icon-192.png', alt: '' }), h('h1', null, t('app.title')),
+      h('p', { class: 'muted' }, t('bio.text')), btn, err,
+      h('p', null, h('a', { href: '#', onclick: async (e) => { e.preventDefault(); await bioDel(); await keyDel(); renderLock(); } }, t('bio.pass'))),
+      installBox())));
+    if (!/iphone|ipad|ipod/i.test(navigator.userAgent)) setTimeout(go, 300);
   }
 
   // ---------- overview ----------
@@ -791,6 +881,8 @@
   async function boot() {
     try { S.i18n = await (await fetch('i18n.json', { cache: 'no-cache' })).json(); } catch (e) { S.i18n = {}; }
     document.title = t('app.title');
+    const rec = await bioGet();
+    if (rec) { renderBioLock(rec); return; }
     const key = await keyGet();
     if (key) {
       try { S.key = key; S.data = await loadData(key); start(); return; } catch (e) {
