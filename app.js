@@ -1,0 +1,781 @@
+/* Depot - private portfolio app. (c) 2026 Amir. All data is encrypted; see tools/crypt.py. */
+'use strict';
+(() => {
+  // ---------- tiny DOM helper ----------
+  const h = (tag, attrs, ...kids) => {
+    const e = document.createElement(tag);
+    if (attrs) for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') e.className = v;
+      else if (k === 'text') e.textContent = v;
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v === true ? '' : v);
+    }
+    for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
+    return e;
+  };
+  const S = { lang: 'fa', i18n: {}, data: null, key: null, range: 252, calc: {}, installEvt: null, proj: true };
+  try { S.lang = localStorage.getItem('depot.lang') || 'fa'; S.proj = localStorage.getItem('depot.proj') !== '0'; } catch (e) { /* private mode */ }
+  const app = document.getElementById('app');
+
+  // ---------- i18n and formatting ----------
+  const t = (k, vars) => {
+    const e = S.i18n[k];
+    let s = e ? (e[S.lang] || e.en || k) : k;
+    if (vars) for (const [a, b] of Object.entries(vars)) s = s.split('{' + a + '}').join(b);
+    return s;
+  };
+  const tx = (o) => (o ? (o[S.lang] || o.en || '') : '');
+  const LOC = { fa: 'fa-IR-u-ca-gregory', en: 'en-US', de: 'de-DE' };
+  const nf = (n, d = 0) => new Intl.NumberFormat(LOC[S.lang], { minimumFractionDigits: d, maximumFractionDigits: d }).format(n);
+  const ok = (n) => n != null && isFinite(n);
+  const money = (n, ccy = 'EUR', d = 0) => {
+    if (!ok(n)) return '—';
+    if (S.lang === 'fa') return nf(n, d) + ' ' + t(ccy === 'USD' ? 'u.usd' : 'u.eur');
+    return new Intl.NumberFormat(LOC[S.lang], { style: 'currency', currency: ccy, minimumFractionDigits: d, maximumFractionDigits: d }).format(n);
+  };
+  const pct = (n, d = 1) => (!ok(n) ? '—' : S.lang === 'en' ? nf(n, d) + '%' : S.lang === 'de' ? nf(n, d) + ' %' : nf(n, d) + '٪');
+  const big = (n, ccy = 'USD') => {
+    if (!ok(n)) return '—';
+    const a = Math.abs(n), tn = a >= 1e12, v = tn ? n / 1e12 : n / 1e9, u = t(tn ? 'u.tn' : 'u.bn');
+    if (S.lang === 'en') return (ccy === 'USD' ? '$' : '€') + nf(v, tn ? 2 : 1) + u;
+    if (S.lang === 'de') return nf(v, tn ? 2 : 1) + ' ' + u + ' ' + (ccy === 'USD' ? '$' : '€');
+    return nf(v, tn ? 2 : 1) + ' ' + u + ' ' + t(ccy === 'USD' ? 'u.usd' : 'u.eur');
+  };
+  const arrow = (n) => (n > 0.0005 ? '▲ ' : n < -0.0005 ? '▼ ' : '■ ');
+  const tone = (n) => (n > 0.0005 ? 'up' : n < -0.0005 ? 'down' : '');
+  const chg = (frac, d = 1) => (!ok(frac) ? h('span', { class: 'muted' }, '—') : h('span', { class: 'chg ' + tone(frac) }, arrow(frac) + pct(Math.abs(frac) * 100, d)));
+  const chgMoney = (n, ccy = 'EUR') => (!ok(n) ? '—' : h('span', { class: 'chg ' + tone(n) }, arrow(n) + money(Math.abs(n), ccy)));
+  const fdate = (iso, opt) => {
+    if (!iso) return '—';
+    const d = new Date(String(iso).length <= 10 ? iso + 'T12:00:00Z' : iso);
+    return new Intl.DateTimeFormat(LOC[S.lang], opt || { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(d);
+  };
+  const fdatetime = (iso) => fdate(iso, { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Berlin' });
+  const months = () => t('mon').split('|');
+
+  // ---------- crypto and storage ----------
+  const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  const idb = (mode, fn) => new Promise((res, rej) => {
+    const r = indexedDB.open('depot', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const tr = r.result.transaction('kv', mode), st = tr.objectStore('kv'), q = fn(st);
+      tr.oncomplete = () => res(q && q.result);
+      tr.onerror = () => rej(tr.error);
+    };
+  });
+  const keyGet = () => idb('readonly', (st) => st.get('key')).catch(() => null);
+  const keySet = (k) => idb('readwrite', (st) => st.put(k, 'key')).catch(() => null);
+  const keyDel = () => idb('readwrite', (st) => st.delete('key')).catch(() => null);
+  async function deriveKey(pass) {
+    const k = await (await fetch('key.json', { cache: 'no-cache' })).json();
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: b64(k.salt), iterations: k.iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  }
+  async function loadData(key) {
+    const env = await (await fetch('data.enc', { cache: 'no-cache' })).json();
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(env.iv) }, key, b64(env.ct));
+    return JSON.parse(new TextDecoder().decode(pt));
+  }
+
+  // ---------- indicators ----------
+  const mean = (a) => a.reduce((s, x) => s + x, 0) / a.length;
+  function indicators(series) {
+    const rows = series.filter((r) => ok(r[1]));
+    const n = rows.length, c = rows.map((r) => r[1]);
+    const sma = (k) => { const o = new Array(n).fill(null); let s = 0; for (let i = 0; i < n; i++) { s += c[i]; if (i >= k) s -= c[i - k]; if (i >= k - 1) o[i] = s / k; } return o; };
+    const ema = (a, k) => { const m = 2 / (k + 1), o = []; a.forEach((x, i) => o.push(i === 0 ? x : x * m + o[i - 1] * (1 - m))); return o; };
+    const s50 = sma(50), s200 = sma(200);
+    const rsi = new Array(n).fill(null);
+    if (n > 15) {
+      let ag = 0, al = 0;
+      for (let i = 1; i <= 14; i++) { const d = c[i] - c[i - 1]; ag += Math.max(d, 0); al += Math.max(-d, 0); }
+      ag /= 14; al /= 14; rsi[14] = al ? 100 - 100 / (1 + ag / al) : 100;
+      for (let i = 15; i < n; i++) { const d = c[i] - c[i - 1]; ag = (ag * 13 + Math.max(d, 0)) / 14; al = (al * 13 + Math.max(-d, 0)) / 14; rsi[i] = al ? 100 - 100 / (1 + ag / al) : 100; }
+    }
+    const e12 = ema(c, 12), e26 = ema(c, 26), macd = c.map((_, i) => e12[i] - e26[i]), sig = ema(macd, 9);
+    return rows.map((r, i) => {
+      let pk = 0; for (let j = Math.max(0, i - 251); j <= i; j++) pk = Math.max(pk, c[j]);
+      return { date: r[0], t: new Date(r[0] + 'T00:00:00Z'), close: c[i], sma50: s50[i], sma200: s200[i], rsi: rsi[i],
+        macd: i >= 25 ? macd[i] : null, sig: i >= 33 ? sig[i] : null, dd: (c[i] / pk - 1) * 100 };
+    });
+  }
+  function fxAt(date) {
+    const fx = S.data.series['EURUSD=X'] || [];
+    let lo = 0, hi = fx.length - 1, best = null;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (fx[m][0] <= date) { best = fx[m][1]; lo = m + 1; } else hi = m - 1; }
+    return best;
+  }
+  const ip = (x, pts) => {
+    if (!ok(x)) return null;
+    if (x <= pts[0][0]) return pts[0][1];
+    for (let i = 1; i < pts.length; i++) if (x <= pts[i][0]) { const [x0, y0] = pts[i - 1], [x1, y1] = pts[i]; return y0 + (y1 - y0) * (x - x0) / (x1 - x0); }
+    return pts[pts.length - 1][1];
+  };
+  const toneOf = (s, kind) => (kind === 'risk' ? (s >= 6.5 ? 'bad' : s >= 3.5 ? 'warn' : 'ok') : (s >= 6.5 ? 'ok' : s >= 3.5 ? 'warn' : 'bad'));
+  const wordOf = (s, kind) => t(kind === 'risk' ? (s >= 6.5 ? 'w.high' : s >= 3.5 ? 'w.medium' : 'w.low') : (s >= 6.5 ? 'w.strong' : s >= 3.5 ? 'w.medium' : 'w.weak'));
+
+  function compute() {
+    const D = S.data;
+    S.calc = {};
+    let total = 0, totalPrev = 0, invested = 0;
+    for (const H of D.holdings) {
+      const rows = indicators(D.series[H.chart] || []);
+      const n = rows.length, L = rows[n - 1], P = rows[n - 2];
+      const year = rows.slice(-252);
+      let hi = year[0]; for (const r of year) if (r.close > hi.close) hi = r;
+      const lr = []; for (let i = 1; i < n; i++) lr.push(Math.log(rows[i].close / rows[i - 1].close));
+      const sd = (a) => { const m = mean(a); return Math.sqrt(mean(a.map((x) => (x - m) ** 2))); };
+      const f = D.facts[H.h] || {};
+      const m = {
+        rows, last: L, prev: P, high: hi, below: (1 - L.close / hi.close) * 100,
+        vs200: (L.close / L.sma200 - 1) * 100, s50v200: (L.sma50 / L.sma200 - 1) * 100, p50: (L.close / L.sma50 - 1) * 100,
+        ret1m: (L.close / rows[Math.max(0, n - 22)].close - 1) * 100, rsi: L.rsi, macdGap: L.macd - L.sig,
+        vol1y: sd(lr.slice(-252)) * Math.sqrt(252) * 100, vol20: sd(lr.slice(-20)) * Math.sqrt(252) * 100,
+      };
+      // euro prices for periods and sparkline
+      const eur = rows.map((r) => [r.date, H.ccy === 'EUR' ? r.close : (fxAt(r.date) ? r.close / fxAt(r.date) : null)]).filter((r) => ok(r[1]));
+      const q = D.quotes[H.eur] || {};
+      const now = ok(q.p) ? q.p : eur[eur.length - 1][1];
+      const back = (k) => (eur.length > k ? eur[eur.length - 1 - k][1] : null);
+      m.eur = eur;
+      m.pos = { value: H.shares * now, prevValue: ok(q.pc) ? H.shares * q.pc : null, now, quoteTime: q.t,
+        r1d: ok(q.pc) ? now / q.pc - 1 : null, r1w: back(5) ? now / back(5) - 1 : null, r1m: back(21) ? now / back(21) - 1 : null,
+        w1: back(5) ? H.shares * back(5) : null, m1: back(21) ? H.shares * back(21) : null };
+      m.pos.pl = m.pos.value - H.invested; m.pos.plPct = m.pos.value / H.invested - 1;
+      total += m.pos.value; totalPrev += m.pos.prevValue || m.pos.value; invested += H.invested;
+      // returns in the chart currency
+      const jan1 = L.date.slice(0, 4) + '-01-01';
+      let ytd = null; for (const r of rows) if (r.date < jan1) ytd = r;
+      m.returns = [['p.1w', rows[n - 6]], ['p.1m', rows[n - 22]], ['p.3m', rows[n - 64]], ['p.6m', rows[n - 127]], ['p.ytd', ytd], ['p.1y', rows[n - 253]]]
+        .filter((x) => x[1]).map(([k, r]) => ({ k, from: r.close, ret: L.close / r.close - 1 }));
+      // signals
+      const sig = [];
+      const add = (id, g, val, unit, score, note, next) => { if (ok(score)) sig.push({ id, g, val, unit, score: Math.round(score * 10) / 10, note, next }); };
+      const r = m.rsi;
+      const rk = r < 30 ? 'lt30' : r < 45 ? 'lt45' : r <= 70 ? 'mid' : 'gt70';
+      add('rsi', 'short', r, 'num1', ip(r, [[0, 2], [30, 3], [45, 5], [55, 7], [65, 8], [75, 6], [100, 4]]), 'n.rsi.' + rk, 'x.rsi.' + rk);
+      add('macd', 'short', m.macdGap, 'macd', ip(m.macdGap / L.close * 100, [[-3, 0], [0, 5], [3, 10]]), m.macdGap < 0 ? 'n.macd.neg' : 'n.macd.pos', m.macdGap < 0 ? 'x.macd.neg' : 'x.macd.pos');
+      add('p50', 'short', m.p50, 'hilo', ip(m.p50, [[-15, 0], [0, 5], [15, 10]]), m.p50 < 0 ? 'n.p50.neg' : 'n.p50.pos', m.p50 < 0 ? 'x.p50.neg' : 'x.p50.pos');
+      const rm = m.ret1m;
+      add('ret1m', 'short', rm, 'spct', ip(rm, [[-15, 0], [0, 5], [15, 10]]), 'n.ret1m.' + (rm < -10 ? 'bigdown' : rm < 0 ? 'down' : rm < 10 ? 'up' : 'bigup'), 'x.ret1m.' + (rm < -10 ? 'bigdown' : rm < 10 ? 'normal' : 'bigup'));
+      add('vs200', 'long', m.vs200, 'hilo', ip(m.vs200, [[-30, 0], [0, 5], [30, 10]]), m.vs200 < 0 ? 'n.vs200.neg' : 'n.vs200.pos', m.vs200 < 0 ? 'x.vs200.neg' : 'x.vs200.pos');
+      const sk = m.s50v200 < 0 ? 'death' : m.vs200 < 0 ? 'warn' : 'ok';
+      add('s50v200', 'long', m.s50v200, 'hilo', ip(m.s50v200, [[-15, 0], [0, 5], [15, 10]]), 'n.s50.' + sk, 'x.s50.' + sk);
+      const hk = m.below >= 20 ? 'bear' : m.below >= 10 ? 'corr' : 'near';
+      add('high', 'long', m.below, 'pct', ip(-m.below, [[-50, 0], [0, 10]]), 'n.high.' + hk, 'x.high.' + hk);
+      if (H.type === 'stock') {
+        const gr = f.revenue_growth;
+        const gk = gr >= 20 ? 'fast' : gr >= 0 ? 'slow' : 'neg';
+        add('growth', 'long', gr, 'pct', ip(gr, [[-10, 0], [0, 3], [20, 7], [40, 10]]), 'n.growth.' + gk, 'x.growth.' + gk);
+        const er = D.earnings[H.h] || [];
+        const beats = er.filter((e) => e[2] > e[1]).length;
+        add('beats', 'long', beats, 'beats', er.length ? beats / er.length * 10 : null, beats >= 3 ? 'n.beats.good' : beats >= 2 ? 'n.beats.mixed' : 'n.beats.bad', beats >= 3 ? 'x.beats.good' : 'x.beats.mixed');
+        const fpe = f.forward_pe;
+        const fk = fpe < 20 ? 'cheap' : fpe <= 35 ? 'fair' : 'rich';
+        add('fpe', 'long', fpe, 'x', ip(fpe, [[10, 10], [20, 7], [30, 4], [50, 1], [80, 0]]), 'n.fpe.' + fk, 'x.fpe.' + fk);
+      }
+      const vk = m.vol1y >= 35 ? 'high' : m.vol1y >= 20 ? 'mid' : 'low';
+      add('vol', 'risk', m.vol1y, 'pct', ip(m.vol1y, [[10, 1], [20, 3], [35, 6], [60, 9], [80, 10]]), 'n.vol.' + vk, { k: 'x.vol', v: { v: nfRaw(m.vol1y / 16) } });
+      const ratio = m.vol20 / m.vol1y, rk2 = ratio > 1.5 ? 'high' : ratio > 1.15 ? 'mid' : 'ok';
+      add('vol20', 'risk', ratio, 'ratio', ip(ratio, [[0.8, 2], [1, 3], [1.5, 7], [2, 10]]), 'n.vol20.' + rk2, 'x.vol20.' + rk2);
+      const beta = ok(f.beta) ? f.beta : 1;
+      add('beta', 'risk', beta, 'num2', ip(beta, [[0.5, 1], [1, 3], [1.5, 5], [2, 8], [2.5, 10]]), beta >= 1.5 ? 'n.beta.high' : beta > 1.05 ? 'n.beta.mid' : 'n.beta.low', { k: 'x.beta', v: { v: nfRaw(beta * 10) } });
+      const single = H.type === 'stock';
+      add('single', 'risk', single, 'yesno', single ? 8 : 2, single ? 'n.single.yes' : 'n.single.no', single ? 'x.single.yes' : 'x.single.no');
+      if (H.type === 'stock' && ok(f.trailing_pe)) {
+        const tk = f.trailing_pe > 50 ? 'rich' : f.trailing_pe > 25 ? 'mid' : 'ok';
+        add('tpe', 'risk', f.trailing_pe, 'x', ip(f.trailing_pe, [[10, 1], [20, 3], [30, 5], [50, 7], [90, 10]]), 'n.tpe.' + tk, 'x.tpe.' + tk);
+      }
+      m.signals = sig;
+      const avg = (g, ids) => { const a = sig.filter((s) => s.g === g && (!ids || ids.includes(s.id))).map((s) => s.score); return a.length ? mean(a) : null; };
+      const sc = { short: avg('short'), trend: avg('long', ['vs200', 's50v200', 'high']), biz: avg('long', ['growth', 'beats', 'fpe']), risk: avg('risk') };
+      sc.long = ok(sc.biz) ? (sc.trend + sc.biz) / 2 : sc.trend;
+      sc.why = (sc.short < 3.5 && ok(sc.biz) && sc.biz >= 6.5 ? 'why.pressure_biz' : sc.short < 3.5 ? 'why.pressure' : sc.short >= 6.5 && sc.long >= 6.5 ? 'why.good' : 'why.mixed');
+      sc.whyRisk = sc.risk >= 6.5 ? 'why.risky' : sc.risk < 5 ? 'why.calm' : null;
+      m.scores = sc;
+      // two 12-month views: technical-led and fundamental-led
+      const A = D.analysts[H.h] || {};
+      const tech = 0.08 + 0.06 * ((sc.short + sc.trend) / 2 - 5) / 5;
+      let fund;
+      if (H.type === 'etf' && A.strat && A.strat.length && A.index) {
+        const tg = A.strat.map((x) => x[1]).sort((a, b) => a - b), med = tg[Math.floor(tg.length / 2)];
+        const yrs = Math.max(0.25, (Date.UTC(2027, 11, 31) - Date.parse(A.index_date)) / 31557600000);
+        fund = 0.5 * (0.5 * (Math.pow(med / A.index, 1 / yrs) - 1)) + 0.5 * 0.08;
+      } else {
+        const biz = ok(sc.biz) ? 0.08 + 0.06 * (sc.biz - 5) / 5 : 0.08;
+        fund = ok(A.tm) ? 0.5 * (0.5 * (A.tm / L.close - 1)) + 0.5 * biz : biz;
+      }
+      const fcT = 0.65 * tech + 0.35 * fund, fcF = 0.35 * tech + 0.65 * fund, gap = Math.abs(tech - fund) * 100;
+      m.fc = { tech, fund, fcT, fcF, gap, agree: Math.max(0, Math.min(10, 10 - gap / 2)), agreeKey: gap < 5 ? 'high' : gap <= 12 ? 'mid' : 'low' };
+      // 12-month range (chart currency) and for the position (euros)
+      const vol = m.vol1y / 100, mu = (fcT + fcF) / 2, proj = [];
+      const y0 = +L.date.slice(0, 4), mo = +L.date.slice(5, 7) - 1, d0 = Math.min(+L.date.slice(8, 10), 28);
+      for (let i = 0; i <= 12; i++) {
+        const tt = i / 12, mid = L.close * Math.pow(1 + mu, tt), w = vol * Math.sqrt(tt);
+        const dt = i === 0 ? L.date : new Date(Date.UTC(y0, mo + i, d0)).toISOString().slice(0, 10);
+        proj.push({ date: dt, t: new Date(dt + 'T00:00:00Z'), mid, low: mid * Math.exp(-w), high: mid * Math.exp(w), a: L.close * Math.pow(1 + fcT, tt), b: L.close * Math.pow(1 + fcF, tt) });
+      }
+      m.proj = proj;
+      const e12 = proj[12];
+      m.posRange = { low: m.pos.value * e12.low / L.close, mid: m.pos.value * e12.mid / L.close, high: m.pos.value * e12.high / L.close };
+      S.calc[H.h] = m;
+    }
+    S.total = { value: total, prev: totalPrev, invested, pl: total - invested };
+    let w1 = 0, m1 = 0, okw = true, okm = true;
+    for (const H of D.holdings) { const p = S.calc[H.h].pos; if (ok(p.w1)) w1 += p.w1; else okw = false; if (ok(p.m1)) m1 += p.m1; else okm = false; }
+    S.total.r1d = total / totalPrev - 1;
+    S.total.r1w = okw ? total / w1 - 1 : null;
+    S.total.r1m = okm ? total / m1 - 1 : null;
+    for (const H of D.holdings) S.calc[H.h].pos.weight = S.calc[H.h].pos.value / total;
+  }
+  function nfRaw(n) { return nf(n, 0); }
+  const fmtUnit = (u, v, ccy) => {
+    switch (u) {
+      case 'num1': return nf(v, 1);
+      case 'num2': return nf(v, 2);
+      case 'pct': return pct(v);
+      case 'spct': return h('span', { class: tone(v / 100) }, arrow(v / 100) + pct(Math.abs(v)));
+      case 'hilo': return pct(Math.abs(v)) + ' ' + t(v >= 0 ? 'u.higher' : 'u.lower');
+      case 'macd': return money(Math.abs(v), ccy, 2) + ' ' + t(v < 0 ? 'u.below_sig' : 'u.above_sig');
+      case 'ratio': return nf(v, 1) + ' ' + t('u.x_normal');
+      case 'beats': return nf(v, 0) + ' ' + t('u.of4');
+      case 'x': return nf(v, 1) + (S.lang === 'fa' ? ' ' : '') + t('u.times');
+      case 'yesno': return t(v ? 'u.yes' : 'u.no');
+      default: return String(v);
+    }
+  };
+  const textOf = (k) => (typeof k === 'string' ? t(k) : t(k.k, k.v));
+
+  // ---------- small widgets ----------
+  const lamps = (score, kind, bigger) => {
+    const on = Math.round(score), tn = toneOf(score, kind);
+    return h('span', { class: 'lamps' + (bigger ? ' big' : ''), role: 'img', 'aria-label': nf(score, 1) + ' ' + t('of10') },
+      Array.from({ length: 10 }, (_, i) => h('i', { class: 'lamp' + (i < on ? ' ' + tn : '') })));
+  };
+  const scoreTxt = (score, kind) => h('span', { class: 'score ' + toneOf(score, kind) }, nf(score, 1) + ' ' + t('of10'));
+  const card = (title, ...kids) => h('section', { class: 'card' }, title ? h('h2', null, title) : null, ...kids);
+  const colorOf = (i) => getComputedStyle(document.documentElement).getPropertyValue('--c' + i).trim() || '#0f5c5e';
+  const hcolor = (hid) => colorOf(Math.max(0, S.data.holdings.findIndex((x) => x.h === hid)));
+
+  // ---------- shell ----------
+  function setLang(l) {
+    S.lang = l;
+    try { localStorage.setItem('depot.lang', l); } catch (e) { /* ignore */ }
+    document.documentElement.lang = l;
+    document.documentElement.dir = l === 'fa' ? 'rtl' : 'ltr';
+    route();
+  }
+  const langBtns = () => h('span', { class: 'langs', role: 'group' }, [['fa', 'فا'], ['en', 'EN'], ['de', 'DE']].map(([l, lab]) =>
+    h('button', { type: 'button', 'aria-pressed': S.lang === l ? 'true' : 'false', onclick: () => setLang(l) }, lab)));
+  function topbar() {
+    const menu = h('div', { class: 'menu hidden', role: 'menu' },
+      h('button', { type: 'button', onclick: () => { menu.classList.add('hidden'); reload(); } }, t('mn.reload')),
+      S.installEvt ? h('button', { type: 'button', onclick: async () => { menu.classList.add('hidden'); S.installEvt.prompt(); S.installEvt = null; } }, t('mn.install')) : null,
+      h('button', { type: 'button', onclick: () => { menu.classList.add('hidden'); location.hash = '#/about'; } }, t('mn.about')),
+      h('button', { type: 'button', onclick: async () => { await keyDel(); S.key = null; S.data = null; location.hash = '#/'; renderLock(); } }, t('mn.lock')));
+    return h('header', { class: 'top' }, h('div', { class: 'wrap' },
+      h('a', { class: 'brand', href: '#/' }, h('img', { src: 'icons/icon-192.png', alt: '' }), h('span', null, t('app.title'))),
+      langBtns(),
+      h('button', { type: 'button', class: 'iconbtn', 'aria-label': 'menu', onclick: () => menu.classList.toggle('hidden') }, '⋮'), menu));
+  }
+  function footer() {
+    const D = S.data;
+    return h('p', { class: 'foot' }, t('ft.updated') + ': ' + fdatetime(D.updated) + ' · ' + t('ft.news') + ': ' + fdate(D.news_checked) + '. ' + t('ft.note'));
+  }
+
+  // ---------- lock screen ----------
+  function renderLock(msg) {
+    document.documentElement.dir = S.lang === 'fa' ? 'rtl' : 'ltr';
+    const inp = h('input', { type: 'password', autocomplete: 'current-password', placeholder: t('lk.pass'), 'aria-label': t('lk.pass') });
+    const rem = h('input', { type: 'checkbox', checked: true });
+    const err = h('p', { class: 'err', role: 'alert' }, msg || '');
+    const btn = h('button', { type: 'submit', class: 'btn block' }, t('lk.open'));
+    const form = h('form', { onsubmit: async (e) => {
+      e.preventDefault();
+      if (!inp.value) return;
+      btn.disabled = true; err.textContent = t('lk.wait');
+      try {
+        const key = await deriveKey(inp.value.trim());
+        let data;
+        try { data = await loadData(key); } catch (e2) { err.textContent = e2 instanceof DOMException || e2.name === 'OperationError' ? t('lk.wrong') : t('lk.offline'); btn.disabled = false; return; }
+        S.key = key; S.data = data;
+        if (rem.checked) await keySet(key);
+        start();
+      } catch (e3) { err.textContent = t('lk.offline'); btn.disabled = false; }
+    } }, inp, h('label', null, rem, t('lk.remember')), btn, err);
+    const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.navigator.standalone;
+    app.replaceChildren(h('div', { class: 'wrap' }, h('div', { class: 'lock' },
+      h('div', { class: 'row', style: null }, langBtns()),
+      h('img', { src: 'icons/icon-192.png', alt: '' }), h('h1', null, t('app.title')), h('p', { class: 'muted' }, t('lk.text')), form,
+      ios ? h('p', { class: 'small muted' }, t('lk.ios')) : null)));
+    setTimeout(() => inp.focus(), 50);
+  }
+
+  // ---------- overview ----------
+  function overview() {
+    const D = S.data, T = S.total;
+    const view = h('main', { class: 'wrap' });
+    const plFrac = T.pl / T.invested;
+    view.append(card(null,
+      h('div', { class: 'muted small' }, t('ov.value')),
+      h('div', { class: 'big' }, money(T.value, 'EUR', 2)),
+      h('p', null, t('ov.lead', { v: money(T.value, 'EUR', 0) }), ' ', chgMoney(T.pl), ' (', chg(plFrac), ')'),
+      h('div', { class: 'kpis' },
+        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.invested')), h('div', { class: 'v' }, money(T.invested, 'EUR', 2))),
+        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.pl')), h('div', { class: 'v' }, chgMoney(T.pl), ' ', chg(plFrac))),
+        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.today')), h('div', { class: 'v' }, chgMoney(T.value - T.prev), ' ', chg(T.r1d))))));
+    // ups and downs
+    const rows = D.holdings.map((H) => { const p = S.calc[H.h].pos; return h('tr', null, h('td', null, h('a', { href: '#/h/' + H.h }, H.short)), h('td', { class: 'n' }, chg(p.r1d)), h('td', { class: 'n' }, chg(p.r1w)), h('td', { class: 'n' }, chg(p.r1m)), h('td', { class: 'n' }, chg(p.plPct))); });
+    rows.push(h('tr', { class: 'total' }, h('td', null, t('mv.total')), h('td', { class: 'n' }, chg(T.r1d)), h('td', { class: 'n' }, chg(T.r1w)), h('td', { class: 'n' }, chg(T.r1m)), h('td', { class: 'n' }, chg(plFrac))));
+    view.append(card(t('ov.moves'), h('div', { class: 'scroll' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('mv.today')), h('th', { class: 'n' }, t('mv.1w')), h('th', { class: 'n' }, t('mv.1m')), h('th', { class: 'n' }, t('mv.since')))),
+      h('tbody', null, rows))), h('p', { class: 'small muted' }, t('mv.note'))));
+    // allocation
+    const singles = D.holdings.filter((H) => H.type === 'stock').reduce((s, H) => s + S.calc[H.h].pos.weight, 0);
+    view.append(card(t('ov.alloc'),
+      h('div', { class: 'alloc' }, D.holdings.map((H) => { const s = h('span'); s.style.width = (S.calc[H.h].pos.weight * 100).toFixed(2) + '%'; s.style.background = hcolor(H.h); return s; })),
+      h('div', { class: 'legend' }, D.holdings.map((H) => { const i = h('i'); i.style.background = hcolor(H.h); return h('span', null, i, H.short + ' ' + pct(S.calc[H.h].pos.weight * 100, 0)); })),
+      h('p', null, t('ov.single') + ': ', h('b', { class: singles > 0.2 ? 'down' : 'up' }, pct(singles * 100, 0)), '. ', h('span', { class: 'muted' }, t('ov.single_note')))));
+    // holding cards
+    view.append(h('h2', null, t('ov.holdings')));
+    for (const H of D.holdings) view.append(holdingCard(H));
+    view.append(longTermCard());
+    view.append(ideasCard());
+    // overall suggestions
+    view.append(card(t('ov.advice'), h('ol', { class: 'list' }, (D.views.all || []).map((o) => h('li', null, tx(o))))));
+    view.append(footer());
+    return view;
+  }
+  function holdingCard(H) {
+    const m = S.calc[H.h], p = m.pos, sc = m.scores, v = (S.data.views[H.h] || {});
+    const svg = sparkline(m.eur.slice(-63));
+    const mini = h('div', { class: 'mini' },
+      [['m.short', sc.short, 'good'], ['m.long', sc.long, 'good'], ['m.risk', sc.risk, 'risk']].map(([k, s, kind]) => [h('span', null, t(k)), lamps(s, kind), scoreTxt(s, kind)]));
+    return h('section', { class: 'card hcard' },
+      h('div', { class: 'head' }, h('span', { class: 'name' }, H.name), h('span', { class: 'muted small' }, t('card.weight') + ' ' + pct(p.weight * 100, 0))),
+      h('div', { class: 'row' }, h('b', null, money(p.value, 'EUR', 2)), h('span', null, t('mv.since') + ': ', chgMoney(p.pl), ' ', chg(p.plPct)), h('span', null, t('mv.today') + ': ', chg(p.r1d))),
+      svg, mini,
+      h('p', null, t(sc.why) + (sc.whyRisk ? t(sc.whyRisk) : '')),
+      v.suggest ? h('div', { class: 'suggest' }, v.tag ? h('span', { class: 'chip ' + v.tag }, t('tag.' + v.tag)) : null, h('b', null, t('card.suggest') + ': '), tx(v.suggest)) : null,
+      h('p', { class: 'small muted' }, t('ov.range') + ': ' + t('ov.range_txt', { l: money(m.posRange.low), m: money(m.posRange.mid), h: money(m.posRange.high) })),
+      h('div', { class: 'mini' }, h('span', null, t('card.agree')), lamps(m.fc.agree, 'good'), h('span', { class: 'score ' + toneOf(m.fc.agree, 'good') }, t(m.fc.agree >= 6.5 ? 'w.high' : m.fc.agree >= 3.5 ? 'w.medium' : 'w.low'))),
+      h('a', { class: 'btn ghost', href: '#/h/' + H.h, role: 'button' }, t('card.open') + ' ', h('span', { class: 'flipx' }, '→')));
+  }
+  function rng(seed) { return () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let z = Math.imul(seed ^ (seed >>> 15), 1 | seed); z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z; return ((z ^ (z >>> 14)) >>> 0) / 4294967296; }; }
+  function simulate(monthly) {
+    const D = S.data, LT = D.longterm || { mu: 0.07, market_vol: 0.16, world: { beta: 0.95, vol: 0.15 }, paths: 3000 };
+    const N = LT.paths, M = 240, sm = LT.market_vol, mu = LT.mu, r = rng(20261126);
+    const gauss = () => { let u = 0; while (u === 0) u = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * r()); };
+    const assets = D.holdings.map((H) => { const lt = H.lt || { beta: 1, vol: 0.17 }; return { v0: S.calc[H.h].pos.value, beta: lt.beta, vol: lt.vol }; });
+    const W = LT.world;
+    const par = (a) => ({ drift: (Math.log(1 + mu) - a.vol * a.vol / 2) / 12, bm: a.beta * sm / Math.sqrt(12), id: Math.sqrt(Math.max(0, a.vol * a.vol - (a.beta * sm) ** 2)) / Math.sqrt(12) });
+    const P = assets.map(par), PW = par(W);
+    const keep = { 120: [], 240: [] }, world = { 120: [], 240: [] }, band = Array.from({ length: 21 }, () => ({ k: [], w: [] }));
+    const start = assets.reduce((s, a) => s + a.v0, 0);
+    for (let n = 0; n < N; n++) {
+      const v = assets.map((a) => a.v0);
+      let extra = 0, wv = start;
+      for (let mth = 1; mth <= M; mth++) {
+        const zm = gauss();
+        for (let i = 0; i < v.length; i++) v[i] *= Math.exp(P[i].drift + P[i].bm * zm + P[i].id * gauss());
+        const gw = Math.exp(PW.drift + PW.bm * zm + PW.id * gauss());
+        extra = extra * gw + monthly; wv = wv * gw + monthly;
+        if (mth % 12 === 0) { const tot = v.reduce((s, x) => s + x, 0) + extra; band[mth / 12].k.push(tot); band[mth / 12].w.push(wv); if (mth === 120 || mth === 240) { keep[mth].push(tot); world[mth].push(wv); } }
+      }
+    }
+    const q = (a, p) => { const s = a.slice().sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+    const inv = (yrs) => S.total.invested + monthly * 12 * yrs;
+    const out = { start, band: band.map((b, i) => (i === 0 ? { y: 0, k: [start, start, start], w: [start, start, start] } : { y: i, k: [q(b.k, 0.1), q(b.k, 0.5), q(b.k, 0.9)], w: [q(b.w, 0.1), q(b.w, 0.5), q(b.w, 0.9)] })) };
+    for (const mth of [120, 240]) out[mth] = { keep: [q(keep[mth], 0.1), q(keep[mth], 0.5), q(keep[mth], 0.9)], world: [q(world[mth], 0.1), q(world[mth], 0.5), q(world[mth], 0.9)],
+      lossK: keep[mth].filter((x) => x < inv(mth / 12)).length / N, lossW: world[mth].filter((x) => x < inv(mth / 12)).length / N, paid: inv(mth / 12) };
+    return out;
+  }
+  function longTermCard() {
+    const box = card(t('lt.title'), h('p', { class: 'small muted' }, t('lt.x')));
+    const body = h('div');
+    const opts = [0, 100, 250, 500];
+    if (S.monthly == null) S.monthly = 0;
+    const btns = h('div', { class: 'ranges', role: 'group', 'aria-label': t('lt.monthly') }, opts.map((v) => h('button', { type: 'button', 'aria-pressed': S.monthly === v ? 'true' : 'false',
+      onclick: (e) => { S.monthly = v; for (const b of btns.children) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); draw(); } }, v === 0 ? t('lt.none') : money(v))));
+    const chartEl = h('div', { class: 'chart' });
+    box.append(h('div', { class: 'small' }, t('lt.monthly') + ':'), btns, body, chartEl, h('p', { class: 'small muted' }, t('lt.infl')));
+    const draw = () => {
+      const R = simulate(S.monthly);
+      const tr = (lab, a) => h('tr', null, h('td', null, lab), ...a.map((x) => h('td', { class: 'n' }, money(x))));
+      body.replaceChildren(...[120, 240].map((mth) => h('div', null,
+        h('h3', null, t('lt.years', { n: nf(mth / 12, 0) })),
+        h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('lt.bad')), h('th', { class: 'n' }, t('lt.mid')), h('th', { class: 'n' }, t('lt.good')))),
+          h('tbody', null, tr(t('lt.keep'), R[mth].keep), tr(t('lt.world'), R[mth].world)))),
+        h('p', { class: 'small' }, t('lt.paid', { n: nf(mth / 12, 0), v: money(R[mth].paid) }) + ' ' + t('lt.loss', { n: nf(mth / 12, 0), a: pct(R[mth].lossK * 100, 0), b: pct(R[mth].lossW * 100, 0) })))),
+        R[240].keep[1] < R[240].world[1] ? h('p', { class: 'now' }, t('lt.lesson')) : null);
+      fanChart(chartEl, R);
+    };
+    S.redraw = draw;
+    requestAnimationFrame(draw);
+    return box;
+  }
+  function fanChart(el, R) {
+    const vals = []; for (const b of R.band) vals.push(...b.k, ...b.w);
+    const W = el.clientWidth || 340, Hh = 230;
+    el.replaceChildren();
+    const svg = d3.select(el).append('svg').attr('width', W).attr('height', Hh).attr('role', 'img').attr('aria-label', t('lt.chart'));
+    const y = d3.scaleLinear().domain([0, d3.max(vals)]).nice().range([Hh - 24, 12]);
+    const fmtK = (v) => (v >= 1000 ? nf(v / 1000, 0) + (S.lang === 'fa' ? ' هزار' : 'k') : nf(v, 0));
+    let maxW = 0; const probe = svg.append('g').attr('class', 'axis');
+    for (const v of y.ticks(4)) { const n = probe.append('text').text(fmtK(v)).node(); maxW = Math.max(maxW, n.getComputedTextLength ? n.getComputedTextLength() : 30); }
+    probe.remove();
+    const m = { l: Math.ceil(maxW) + 8, r: 8 };
+    const x = d3.scaleLinear().domain([0, 20]).range([m.l, W - m.r]);
+    svg.append('g').attr('class', 'gridl').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(4).tickSize(-(W - m.l - m.r)).tickFormat(''));
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(4).tickSize(0).tickPadding(5).tickFormat(fmtK)).call((g) => g.select('.domain').remove());
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${Hh - 24})`).call(d3.axisBottom(x).tickValues([0, 5, 10, 15, 20]).tickSizeOuter(0).tickFormat((v) => t('lt.years', { n: nf(v, 0) })));
+    for (const [key, ci] of [['w', 1], ['k', 0]]) {
+      svg.append('path').datum(R.band).attr('d', d3.area().x((b) => x(b.y)).y0((b) => y(b[key][0])).y1((b) => y(b[key][2]))).style('fill', colorOf(ci)).style('fill-opacity', 0.13);
+      svg.append('path').datum(R.band).attr('d', d3.line().x((b) => x(b.y)).y((b) => y(b[key][1]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', 2);
+    }
+    const lg = h('div', { class: 'clegend' }, [['lt.keep', 0], ['lt.world', 1]].map(([k, ci]) => { const i = h('i'); i.style.borderTopColor = colorOf(ci); return h('span', null, i, t(k)); }), h('span', null, t('lt.chart')));
+    el.append(lg);
+  }
+  function ideasCard() {
+    const D = S.data, T = S.total;
+    const usNow = D.holdings.reduce((sum, H) => sum + S.calc[H.h].pos.value * (H.us == null ? 1 : H.us), 0) / T.value;
+    const box = card(t('id.title'), h('p', null, t('id.intro', { us: pct(usNow * 100, 0) })));
+    for (const I of D.ideas || []) {
+      const after = I.us == null ? null : (usNow * T.value + 1000 * I.us) / (T.value + 1000);
+      box.append(h('div', { class: 'sig' },
+        h('div', { class: 't' }, h('span', { class: 'nm' }, I.name), h('span', { class: 'vl small muted', dir: 'ltr' }, I.ticker + ' · ' + I.isin)),
+        h('div', null, h('b', null, t('id.what') + ': '), tx(I.what)),
+        h('div', null, h('b', null, t('id.why') + ': '), tx(I.why)),
+        h('div', { class: 'small' }, t('id.cost') + ': ' + pct(I.ter, 2) + (after != null ? ' · ' + t('id.effect', { a: pct(usNow * 100, 0), b: pct(after * 100, 0) }) : ''),
+          ' · ', h('a', { href: I.src, target: '_blank', rel: 'noopener noreferrer' }, 'justETF'))));
+    }
+    box.append(h('p', { class: 'small muted' }, t('id.check')));
+    return box;
+  }
+  function sparkline(eur) {
+    const W = 320, H = 46, div = h('div', { class: 'spark' });
+    if (!eur.length) return div;
+    const x = d3.scaleLinear().domain([0, eur.length - 1]).range([2, W - 2]);
+    const y = d3.scaleLinear().domain(d3.extent(eur, (r) => r[1])).nice().range([H - 3, 3]);
+    const up = eur[eur.length - 1][1] >= eur[0][1];
+    const s = d3.select(div).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('preserveAspectRatio', 'none').attr('width', '100%').attr('height', H).attr('aria-hidden', 'true');
+    s.append('path').datum(eur).attr('d', d3.line().x((_, i) => x(i)).y((r) => y(r[1]))).attr('fill', 'none').attr('stroke-width', 2).attr('vector-effect', 'non-scaling-stroke')
+      .style('stroke', getComputedStyle(document.documentElement).getPropertyValue(up ? '--up' : '--down').trim());
+    return div;
+  }
+
+  // ---------- detail ----------
+  function detail(hid) {
+    const D = S.data, H = D.holdings.find((x) => x.h === hid);
+    if (!H) { location.hash = '#/'; return h('main'); }
+    const m = S.calc[hid], p = m.pos, sc = m.scores, L = m.last, f = D.facts[hid] || {}, v = D.views[hid] || {};
+    const view = h('main', { class: 'wrap' });
+    view.append(h('a', { class: 'btn ghost back', href: '#/', role: 'button' }, h('span', { class: 'flipx' }, '←'), ' ' + t('nav.back')));
+    view.append(h('h1', null, H.name));
+    view.append(h('p', null, t('t.lead', { n: H.short, p: money(L.close, H.ccy, 2), d: pct(m.below) }) + ' ' + t(sc.why) + (sc.whyRisk ? t(sc.whyRisk) : '')));
+    // position
+    view.append(card(t('d.position'),
+      h('div', { class: 'kpis' },
+        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('d.pos_value')), h('div', { class: 'v' }, money(p.value, 'EUR', 2))),
+        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('d.pos_pl')), h('div', { class: 'v' }, chgMoney(p.pl), ' ', chg(p.plPct))),
+        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('mv.today')), h('div', { class: 'v' }, chg(p.r1d))),
+        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('card.weight')), h('div', { class: 'v' }, pct(p.weight * 100, 0)))),
+      h('p', { class: 'small muted' }, t('d.position_txt', { s: nf(H.shares, 4), a: money(H.avg, 'EUR', 2) }) + ' · ' + t('ov.range') + ': ' + t('ov.range_txt', { l: money(m.posRange.low), m: money(m.posRange.mid), h: money(m.posRange.high) })),
+      v.suggest ? h('div', { class: 'suggest' }, v.tag ? h('span', { class: 'chip ' + v.tag }, t('tag.' + v.tag)) : null, h('b', null, t('card.suggest') + ': '), tx(v.suggest)) : null));
+    // 30-second summary
+    const meter = (k, s, kind, hint) => h('div', { class: 'meter' }, h('div', { class: 'lbl' }, t(k)), h('div', { class: 'hint' }, t(hint)),
+      h('div', { class: 'bar' }, lamps(s, kind, true), scoreTxt(s, kind)), h('div', { class: 'hint' }, wordOf(s, kind)));
+    const ins = D.insights[hid] || [];
+    const nextE = f.next_earnings;
+    view.append(card(t('d.summary'),
+      h('div', { class: 'meters' }, meter('m.short', sc.short, 'good', 'm.short_hint'), meter('m.long', sc.long, 'good', 'm.long_hint'), meter('m.risk', sc.risk, 'risk', 'm.risk_hint')),
+      h('h3', null, t('d.risks')), h('ul', { class: 'list' }, ins.filter((i) => i.t === 'risk').map((i) => h('li', null, h('b', null, tx(i.ti) + ': '), tx(i.tx)))),
+      h('h3', null, t('d.opps')), h('ul', { class: 'list' }, ins.filter((i) => i.t === 'opp').map((i) => h('li', null, h('b', null, tx(i.ti) + ': '), tx(i.tx)))),
+      nextE ? h('p', { class: 'small muted' }, t('d.next_earn') + ' ' + fdate(String(nextE).slice(0, 10))) : null));
+    view.append(sourcesCard(H));
+    view.append(forecastCard(H, m));
+    // price chart
+    const chartEl = h('div', { class: 'chart' });
+    const e12 = m.proj[12];
+    const rangeBtns = h('div', { class: 'ranges', role: 'group', 'aria-label': t('d.range') }, [[63, 'd.3mo'], [126, 'd.6mo'], [252, 'd.1y'], [600, 'd.2y']].map(([n, k]) =>
+      h('button', { type: 'button', 'aria-pressed': S.range === n ? 'true' : 'false', onclick: (e) => { S.range = n; for (const b of rangeBtns.children) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); drawAll(); } }, t(k))));
+    const swatch = (i, dash) => { const e = h('i', { class: dash ? 'dash' : null }); e.style.borderTopColor = colorOf(i); return e; };
+    const projBtn = h('button', { type: 'button', 'aria-pressed': S.proj ? 'true' : 'false' }, t(S.proj ? 'd.proj_hide' : 'd.proj_show'));
+    projBtn.addEventListener('click', () => { S.proj = !S.proj; try { localStorage.setItem('depot.proj', S.proj ? '1' : '0'); } catch (e) { /* ignore */ } projBtn.textContent = t(S.proj ? 'd.proj_hide' : 'd.proj_show'); projBtn.setAttribute('aria-pressed', S.proj ? 'true' : 'false'); rangeTxt.classList.toggle('hidden', !S.proj); drawAll(); });
+    rangeBtns.append(projBtn);
+    const rangeTxt = h('p', { class: S.proj ? null : 'hidden' }, t('d.range_txt2', { d: fdate(e12.date), a: money(e12.a, H.ccy), b: money(e12.b, H.ccy), l: money(e12.low, H.ccy), h: money(e12.high, H.ccy) }));
+    view.append(card(t('d.price'), h('p', { class: 'small muted' }, t('d.price_x')), rangeBtns,
+      h('div', { class: 'clegend' }, h('span', null, swatch(0), t('lg.close')), h('span', null, swatch(1), t('lg.sma50')), h('span', null, swatch(2), t('lg.sma200')), h('span', null, swatch(2, true), t('lg.tech')), h('span', null, swatch(1, true), t('lg.fund'))),
+      chartEl,
+      rangeTxt,
+      nowBox(m, ['vs200', 's50v200']),
+      h('details', null, h('summary', null, t('d.howto')), h('ul', { class: 'list small' }, ['d.howto1', 'd.howto2b', 'd.howto3', 'd.howto4'].map((k) => h('li', null, t(k)))))));
+    const rsiEl = h('div', { class: 'chart' }), ddEl = h('div', { class: 'chart' });
+    view.append(card(t('d.rsi'), h('p', { class: 'small muted' }, t('d.rsi_x')), rsiEl, nowBox(m, ['rsi', 'macd'])));
+    view.append(card(t('d.dd'), h('p', { class: 'small muted' }, t('d.dd_x')), ddEl, nowBox(m, ['high'])));
+    // signals
+    const sigBox = h('div');
+    for (const g of ['short', 'long', 'risk']) {
+      const list = m.signals.filter((s) => s.g === g);
+      if (!list.length) continue;
+      const kind = g === 'risk' ? 'risk' : 'good';
+      sigBox.append(h('div', { class: 'grp' }, t('g.' + g)));
+      for (const s of list) sigBox.append(h('div', { class: 'sig' },
+        h('div', { class: 't' }, h('span', { class: 'nm' }, t('s.' + s.id)), h('span', { class: 'vl' }, fmtUnit(s.unit, s.val, H.ccy))),
+        h('div', { class: 'sc' }, lamps(s.score, kind), scoreTxt(s.score, kind)),
+        h('div', null, textOf(s.note)), h('div', { class: 'nx' }, textOf(s.next))));
+    }
+    view.append(card(t('d.signals'), h('p', { class: 'small muted' }, t('d.signals_x')), h('div', { class: 'small muted' }, t('th.meaning')), sigBox));
+    // news
+    const news = (D.news[hid] || []).slice().sort((a, b) => (a.d < b.d ? 1 : -1));
+    view.append(card(t('d.news'), h('p', { class: 'small muted' }, t('d.news_x') + ' ' + t('ft.news') + ': ' + fdate(D.news_checked) + '.'),
+      news.map((n) => h('div', { class: 'news' },
+        h('div', { class: 'meta' }, fdate(n.d) + ' · ' + tx(D.kinds[n.k]) + ' · ', /^https?:\/\//.test(n.u) ? h('a', { href: n.u, target: '_blank', rel: 'noopener noreferrer' }, n.s) : n.s),
+        h('div', null, tx(n.mn)), h('div', { class: 'ev' }, t('news.label') + ': ' + tx(n.ev))))));
+    view.append(moreDetails(H));
+    view.append(glossary());
+    view.append(footer());
+    const drawAll = () => { priceChart(chartEl, H, m); smallChart(rsiEl, m, 'rsi'); smallChart(ddEl, m, 'dd'); };
+    requestAnimationFrame(drawAll);
+    S.redraw = drawAll;
+    return view;
+  }
+  function forecastCard(H, m) {
+    const f = m.fc, L = m.last;
+    const row = (k, r, ci) => { const sw = h('i'); sw.style.borderTopColor = colorOf(ci); return h('div', { class: 'sig' },
+      h('div', { class: 't' }, h('span', { class: 'nm' }, h('span', { class: 'clegend' }, sw), t(k)), h('span', { class: 'vl' }, chg(r))),
+      h('div', null, t('fc.row', { p: pct(r * 100), v: money(L.close * (1 + r), H.ccy) }))); };
+    return card(t('fc.title'), h('p', { class: 'small muted' }, t('fc.x')),
+      row('fc.tech', f.fcT, 2), row('fc.fund', f.fcF, 1),
+      h('div', { class: 'mini' }, h('span', null, t('fc.agree')), lamps(f.agree, 'good', true), scoreTxt(f.agree, 'good')),
+      h('p', null, t('fc.ag.' + f.agreeKey) + ' ' + t('fc.gap', { t: pct(f.tech * 100), f: pct(f.fund * 100), g: nf(f.gap, 1) })),
+      h('details', null, h('summary', null, t('fc.how')), h('ul', { class: 'list small' }, ['fc.how1', 'fc.how2', 'fc.how3'].map((k) => h('li', null, t(k))))));
+  }
+  function nowBox(m, ids) {
+    const list = ids.map((id) => m.signals.find((s) => s.id === id)).filter(Boolean);
+    return h('div', { class: 'now' }, h('b', null, t('d.now_means')), list.map((s) => h('p', null, textOf(s.note) + ' ' + textOf(s.next))));
+  }
+  function sourcesCard(H) {
+    const A = S.data.analysts[H.h], v = S.data.views[H.h] || {}, m = S.calc[H.h];
+    if (!A) return h('span');
+    if (H.type === 'etf') {
+      const idx = A.index;
+      return card(t('d.sources'),
+        h('p', null, t('an.idx', { d: fdate(A.index_date), v: nf(idx, 0) })),
+        h('h3', null, t('d.strategists')),
+        h('table', null, h('tbody', null, (A.strat || []).map(([firm, tg]) => h('tr', null, h('td', null, firm), h('td', { class: 'n' }, nf(tg, 0)), h('td', { class: 'n' }, chg(tg / idx - 1, 0)))))),
+        v.sources ? h('p', null, tx(v.sources)) : null,
+        h('p', { class: 'small muted' }, t('an.src_etf', { d: fdate(A.asof) })));
+    }
+    const nowN = A.sb + A.b + A.h + A.s + A.ss, n3 = A.sb3 + A.b3 + A.h3 + A.s3 + A.ss3;
+    const buy = A.sb + A.b, buy3 = A.sb3 + A.b3;
+    const share = buy / nowN, share3 = buy3 / n3;
+    const stack = (sb, b, hh, s, tot) => h('div', { class: 'stack' }, [['sb', sb], ['b', b], ['h', hh], ['s', s]].filter((x) => x[1] > 0).map(([c, n]) => {
+      const e = h('span', { class: c, title: String(n) }, n / tot > 0.07 ? nf(n, 0) : ''); e.style.width = (n / tot * 100).toFixed(2) + '%'; return e; }));
+    const legend = h('div', { class: 'legend small' }, [['sb', 'r.strong_buy', A.sb], ['b', 'r.buy', A.b], ['h', 'r.hold', A.h], ['s', 'r.sell', A.s + A.ss]].map(([c, k, n]) =>
+      h('span', null, h('span', { class: 'stack sw', 'aria-hidden': 'true' }, h('span', { class: c })), t(k) + ': ' + nf(n, 0) + ' ' + t('an.people') + ' (' + pct(n / nowN * 100, 0) + ')')));
+    const trendKey = share - share3 > 0.03 ? 'an.more' : share - share3 < -0.03 ? 'an.less' : 'an.same';
+    const price = m.last.close;
+    return card(t('d.sources'),
+      h('p', { class: 'small muted' }, t('an.counts')),
+      h('div', { class: 'stackrow' }, h('span', null, t('d.now') + ' (' + nf(nowN, 0) + ')'), stack(A.sb, A.b, A.h, A.s + A.ss, nowN)),
+      h('div', { class: 'stackrow' }, h('span', null, t('d.3m') + ' (' + nf(n3, 0) + ')'), stack(A.sb3, A.b3, A.h3, A.s3 + A.ss3, n3)),
+      legend,
+      h('p', null, t('an.share', { n: nf(nowN, 0), k: nf(buy, 0), p: pct(share * 100, 0) }) + ' ' + t(trendKey, { p: pct(share3 * 100, 0) })),
+      ok(A.tm) ? h('p', null, t('an.target', { t: money(A.tm, 'USD'), c: (A.tm >= price ? arrow(1) : arrow(-1)) + pct(Math.abs(A.tm / price - 1) * 100, 0), l: money(A.tl, 'USD'), h: money(A.th, 'USD') })) : null,
+      v.sources ? h('p', null, tx(v.sources)) : null,
+      h('p', { class: 'small muted' }, t('d.sources_note')),
+      h('p', { class: 'small muted' }, t('an.src', { d: fdate(A.asof) })));
+  }
+  function moreDetails(H) {
+    const D = S.data, m = S.calc[H.h], f = D.facts[H.h] || {};
+    const ret = h('table', null, h('thead', null, h('tr', null, h('th', null, t('th.period')), h('th', { class: 'n' }, t('th.start')), h('th', { class: 'n' }, t('th.change')))),
+      h('tbody', null, m.returns.map((r) => h('tr', null, h('td', null, t(r.k)), h('td', { class: 'n' }, money(r.from, H.ccy, 2)), h('td', { class: 'n' }, chg(r.ret))))));
+    const factRows = [];
+    const fr = (k, val) => factRows.push(h('tr', null, h('td', null, t('f.' + k)), h('td', { class: 'n' }, val)));
+    if (H.type === 'etf') {
+      factRows.push(h('tr', null, h('td', { colspan: 2, class: 'grp' }, t('grp.fund'))));
+      fr('index', f.index); fr('ter', pct(f.ter, 2)); fr('n_holdings', '~' + nf(f.n_holdings, 0)); fr('policy', t('f.policy_acc')); fr('domicile', t('f.domicile_v'));
+    } else {
+      factRows.push(h('tr', null, h('td', { colspan: 2, class: 'grp' }, t('grp.biz'))));
+      fr('revenue_ttm', big(f.revenue_ttm)); fr('revenue_growth', pct(f.revenue_growth)); fr('operating_margin', pct(f.operating_margin)); fr('profit_margin', pct(f.profit_margin));
+      fr('free_cash_flow', big(f.free_cash_flow)); fr('total_cash', big(f.total_cash)); fr('total_debt', big(f.total_debt));
+      factRows.push(h('tr', null, h('td', { colspan: 2, class: 'grp' }, t('grp.fc'))));
+      fr('q4_revenue_est', big(f.q4_revenue_est)); fr('eps_est_next', money(f.eps_est_next, 'USD', 2)); fr('eps_growth_next', pct(f.eps_growth_next)); fr('revenue_growth_next', pct(f.revenue_growth_next));
+      factRows.push(h('tr', null, h('td', { colspan: 2, class: 'grp' }, t('grp.val'))));
+      fr('market_cap', big(f.market_cap)); fr('trailing_pe', fmtUnit('x', f.trailing_pe)); fr('forward_pe', fmtUnit('x', f.forward_pe)); fr('beta', nf(f.beta, 2));
+    }
+    const kids = [h('h3', null, t('d.returns')), h('div', { class: 'scroll' }, ret), h('h3', null, t('d.facts')), h('div', { class: 'scroll' }, h('table', null, h('tbody', null, factRows)))];
+    const er = D.earnings[H.h];
+    if (er && er.length) kids.push(h('h3', null, t('d.earnings')), h('div', { class: 'scroll' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, t('th.quarter')), h('th', { class: 'n' }, t('th.est')), h('th', { class: 'n' }, t('th.act')), h('th', { class: 'n' }, t('th.diff')))),
+      h('tbody', null, er.map(([q, est, act, s]) => h('tr', null, h('td', null, fdate(q, { month: 'short', year: 'numeric', timeZone: 'UTC' })), h('td', { class: 'n' }, money(est, 'USD', 2)), h('td', { class: 'n' }, money(act, 'USD', 2)), h('td', { class: 'n' }, chg(s / 100))))))));
+    const ch = D.changes[H.h];
+    if (ch && ch.length) kids.push(h('h3', null, t('d.changes')), h('div', { class: 'scroll' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', null, t('th.date')), h('th', null, t('th.firm')), h('th', null, t('th.rating')), h('th', { class: 'n' }, t('th.target')), h('th', { class: 'n' }, t('th.prior')))),
+      h('tbody', null, ch.map(([d, firm, rt, tg, pr]) => h('tr', null, h('td', null, fdate(d, { day: 'numeric', month: 'short', timeZone: 'UTC' })), h('td', null, firm), h('td', { dir: 'ltr' }, rt), h('td', { class: 'n' }, ok(tg) ? money(tg, 'USD') : '—'), h('td', { class: 'n' }, ok(pr) ? money(pr, 'USD') : '—')))))));
+    return h('section', { class: 'card' }, h('details', null, h('summary', null, t('d.more')), kids));
+  }
+  function glossary() {
+    const keys = ['gl.ma', 'gl.cross', 'gl.rsi', 'gl.macd', 'gl.vol', 'gl.beta', 'gl.pe', 'gl.eps', 'gl.dd', 'gl.etf', 'gl.trim', 'gl.tax'];
+    return h('section', { class: 'card' }, h('details', null, h('summary', null, t('d.glossary')),
+      h('dl', null, keys.map((k) => { const [a, b] = t(k).split('|'); return [h('dt', null, a), h('dd', null, b)]; }))));
+  }
+
+  // ---------- charts ----------
+  const cssv = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  function frame(el, H, vals, yFmt, xDomain, label) {
+    const W = el.clientWidth || 340;
+    el.replaceChildren();
+    const svg = d3.select(el).append('svg').attr('width', W).attr('height', H).attr('role', 'img').attr('aria-label', label);
+    const y = d3.scaleLinear().domain(d3.extent(vals)).nice().range([H - 24, 20]);
+    let maxW = 0;
+    const probe = svg.append('g').attr('class', 'axis');
+    for (const v of y.ticks(5)) { const n = probe.append('text').text(yFmt(v)).node(); maxW = Math.max(maxW, n.getComputedTextLength ? n.getComputedTextLength() : 30); }
+    probe.remove();
+    const m = { l: Math.ceil(maxW) + 8, r: 8, t: 20, b: 24 };
+    const x = d3.scaleUtc().domain(xDomain).range([m.l, W - m.r]);
+    svg.append('g').attr('class', 'gridl').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(W - m.l - m.r)).tickFormat(''));
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5).tickSize(0).tickPadding(5).tickFormat(yFmt)).call((g) => g.select('.domain').remove());
+    const span = (xDomain[1] - xDomain[0]) / 2629800000, maxT = Math.max(2, Math.floor((W - m.l - m.r) / 58));
+    let k = 12; for (const c of [1, 2, 3, 6, 12]) { if (span / c <= maxT) { k = c; break; } }
+    const mon = months();
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - m.b})`)
+      .call(d3.axisBottom(x).tickValues(x.ticks(d3.utcMonth.every(k))).tickSizeOuter(0).tickFormat((d) => (d.getUTCMonth() === 0 ? nf(d.getUTCFullYear(), 0).replace(/[٬,.]/g, '') : mon[d.getUTCMonth()])));
+    return { svg, x, y, m, W, H };
+  }
+  const label = (svg, x, y, s, anchor, cls) => svg.append('text').attr('class', 'anno' + (cls ? ' ' + cls : '')).attr('x', x).attr('y', y).attr('text-anchor', anchor || 'middle').text(s);
+  function hover(el, F, pick) {
+    const { svg, m, W, H } = F;
+    const rule = svg.append('line').attr('y1', m.t).attr('y2', H - m.b).style('stroke', cssv('--ref')).style('display', 'none');
+    const tip = h('div', { class: 'tip', dir: S.lang === 'fa' ? 'rtl' : 'ltr' });
+    el.append(tip);
+    const hide = () => { rule.style('display', 'none'); tip.style.display = 'none'; };
+    svg.append('rect').attr('x', m.l).attr('y', 0).attr('width', Math.max(0, W - m.l - m.r)).attr('height', H - m.b).style('fill', 'transparent').style('touch-action', 'pan-y')
+      .on('pointermove', (ev) => {
+        const p = pick(F.x.invert(d3.pointer(ev)[0]));
+        if (!p) return;
+        const cx = F.x(p.t);
+        rule.attr('x1', cx).attr('x2', cx).style('display', null);
+        tip.replaceChildren(h('b', null, p.title), p.lines.map(([a, b]) => h('div', null, a + ': ' + b)));
+        tip.style.display = 'block';
+        const tw = tip.offsetWidth;
+        tip.style.left = (cx + 10 + tw > W ? Math.max(0, cx - 10 - tw) : cx + 10) + 'px';
+      }).on('pointerleave', hide).on('pointercancel', hide);
+  }
+  function priceChart(el, H, m) {
+    const rows = m.rows.slice(-S.range), proj = m.proj, last = rows[rows.length - 1];
+    const A = S.data.analysts[H.h] || {};
+    const target = S.proj && H.type === 'stock' && ok(A.tm) ? A.tm : null;
+    const vals = [];
+    for (const r of rows) for (const k of ['close', 'sma50', 'sma200']) if (ok(r[k])) vals.push(r[k]);
+    if (S.proj) for (const p of proj) vals.push(p.low, p.high);
+    if (target) vals.push(target);
+    const Hh = 340;
+    const F = frame(el, Hh, vals, (v) => nf(v, 0), [rows[0].t, S.proj ? proj[12].t : last.t], t('d.price'));
+    const { svg, x, y, m: mm } = F;
+    label(svg, mm.l - 4, 12, H.ccy === 'USD' ? t('u.usd') : t('u.eur'), 'end', 'muted');
+    const c0 = colorOf(0);
+    if (S.proj) {
+    svg.append('path').datum(proj).attr('d', d3.area().x((p) => x(p.t)).y0((p) => y(p.low)).y1((p) => y(p.high))).style('fill', c0).style('fill-opacity', 0.09);
+    for (const k of ['low', 'high']) svg.append('path').datum(proj).attr('d', d3.line().x((p) => x(p.t)).y((p) => y(p[k]))).style('fill', 'none').style('stroke', c0).style('stroke-width', 1.1).style('stroke-dasharray', '2 4');
+    for (const [k, ci] of [['a', 2], ['b', 1]]) svg.append('path').datum(proj).attr('d', d3.line().x((p) => x(p.t)).y((p) => y(p[k]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', 2).style('stroke-dasharray', '6 4');
+    const e = proj[12];
+    label(svg, x(e.t) - 3, y(e.high) - 6, t('c.good') + ' ' + money(e.high, H.ccy), 'end');
+    const ya = y(e.a), yb = y(e.b), sep = Math.abs(ya - yb) < 14 ? (ya < yb ? -7 : 7) : 0;
+    label(svg, x(e.t) - 3, ya - 6 + sep, t('fc.tech') + ' ' + money(e.a, H.ccy), 'end');
+    label(svg, x(e.t) - 3, yb + 14 - sep, t('fc.fund') + ' ' + money(e.b, H.ccy), 'end');
+    label(svg, x(e.t) - 3, y(e.low) + 14, t('c.bad') + ' ' + money(e.low, H.ccy), 'end');
+    if (target) {
+      svg.append('circle').attr('cx', x(e.t)).attr('cy', y(target)).attr('r', 5).style('fill', cssv('--panel')).style('stroke', cssv('--fg')).style('stroke-width', 1.5);
+      label(svg, x(e.t) - 9, y(target) + 4, t('c.target') + ' ' + money(target, 'USD'), 'end', 'muted');
+    }
+    }
+    svg.append('line').attr('x1', x(last.t)).attr('x2', x(last.t)).attr('y1', mm.t - 4).attr('y2', Hh - mm.b).style('stroke', cssv('--ref')).style('stroke-dasharray', '3 3');
+    label(svg, x(last.t), mm.t - 7, t('c.today'), 'middle', 'muted');
+    [['sma200', 2, 1.3], ['sma50', 1, 1.3], ['close', 0, 1.9]].forEach(([k, ci, w]) => svg.append('path').datum(rows)
+      .attr('d', d3.line().defined((r) => ok(r[k])).x((r) => x(r.t)).y((r) => y(r[k]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', w));
+    const hi = rows.find((r) => r.date === m.high.date);
+    if (hi) { svg.append('circle').attr('cx', x(hi.t)).attr('cy', y(hi.close)).attr('r', 3.5).style('fill', cssv('--fg')); label(svg, x(hi.t), y(hi.close) - 8, t('c.high') + ' ' + money(hi.close, H.ccy)); }
+    svg.append('circle').attr('cx', x(last.t)).attr('cy', y(last.close)).attr('r', 4.5).style('fill', c0);
+    const below = ok(last.sma200) && last.close < last.sma200;
+    label(svg, x(last.t) - 7, y(last.close) + 17, t('c.last') + ' ' + money(last.close, H.ccy) + (below ? ' · ' + t('c.below200') : ''), 'end');
+    const bh = d3.bisector((r) => r.t).center, bp = d3.bisector((p) => p.t).center;
+    hover(el, F, (tt) => {
+      if (tt <= last.t || !S.proj) { const r = rows[bh(rows, tt)]; return r && { t: r.t, title: fdate(r.date), lines: [[t('lg.close'), money(r.close, H.ccy, 2)], [t('lg.sma50'), money(r.sma50, H.ccy, 2)], [t('lg.sma200'), money(r.sma200, H.ccy, 2)]] }; }
+      const p = proj[bp(proj, tt)];
+      return p && { t: p.t, title: fdate(p.date) + ' (' + t('c.approx') + ')', lines: [[t('c.good'), money(p.high, H.ccy)], [t('fc.tech'), money(p.a, H.ccy)], [t('fc.fund'), money(p.b, H.ccy)], [t('c.bad'), money(p.low, H.ccy)]] };
+    });
+  }
+  function smallChart(el, m, kind) {
+    const rows = m.rows.slice(-S.range).filter((r) => ok(kind === 'rsi' ? r.rsi : r.dd));
+    const field = kind === 'rsi' ? 'rsi' : 'dd';
+    const vals = rows.map((r) => r[field]).concat(kind === 'rsi' ? [0, 100] : [0, -25]);
+    const F = frame(el, 220, vals, kind === 'rsi' ? (v) => nf(v, 0) : (v) => pct(v, 0), [rows[0].t, rows[rows.length - 1].t], t(kind === 'rsi' ? 'd.rsi' : 'd.dd'));
+    const { svg, x, y, m: mm, W } = F;
+    const c0 = colorOf(0);
+    if (kind === 'dd') svg.append('path').datum(rows).attr('d', d3.area().x((r) => x(r.t)).y0(y(0)).y1((r) => y(r.dd))).style('fill', c0).style('fill-opacity', 0.15);
+    const refs = kind === 'rsi' ? [[70, 'c.ob'], [30, 'c.os']] : [[-10, 'c.corr'], [-20, 'c.bear']];
+    for (const [v, k] of refs) {
+      svg.append('line').attr('x1', mm.l).attr('x2', W - mm.r).attr('y1', y(v)).attr('y2', y(v)).style('stroke', cssv('--ref')).style('stroke-dasharray', '4 3');
+      label(svg, mm.l + 4, y(v) - 4, t(k), 'start', 'muted');
+    }
+    svg.append('path').datum(rows).attr('d', d3.line().x((r) => x(r.t)).y((r) => y(r[field]))).style('fill', 'none').style('stroke', c0).style('stroke-width', 1.7);
+    const last = rows[rows.length - 1];
+    svg.append('circle').attr('cx', x(last.t)).attr('cy', y(last[field])).attr('r', 4).style('fill', c0);
+    label(svg, x(last.t) - 7, y(last[field]) + (kind === 'rsi' ? -8 : 16), t('c.nowv') + ': ' + (kind === 'rsi' ? nf(last.rsi, 0) : pct(Math.abs(last.dd), 0) + ' ' + t('c.below_high')), 'end');
+    const bh = d3.bisector((r) => r.t).center;
+    hover(el, F, (tt) => { const r = rows[bh(rows, tt)]; return r && { t: r.t, title: fdate(r.date), lines: [[kind === 'rsi' ? 'RSI' : t('c.below_high'), kind === 'rsi' ? nf(r.rsi, 1) : pct(Math.abs(r.dd))]] }; });
+  }
+
+  // ---------- about ----------
+  function about() {
+    return h('main', { class: 'wrap' }, h('a', { class: 'btn ghost back', href: '#/', role: 'button' }, h('span', { class: 'flipx' }, '←'), ' ' + t('nav.back')),
+      card(t('mn.about'), h('p', null, t('ab.text'))), footer());
+  }
+
+  // ---------- routing ----------
+  function route() {
+    if (!S.data) { renderLock(); return; }
+    document.documentElement.lang = S.lang;
+    document.documentElement.dir = S.lang === 'fa' ? 'rtl' : 'ltr';
+    const hash = location.hash || '#/';
+    let view;
+    S.redraw = null;
+    if (hash.startsWith('#/h/')) view = detail(hash.slice(4));
+    else if (hash === '#/about') view = about();
+    else view = overview();
+    app.replaceChildren(topbar(), view);
+    window.scrollTo(0, 0);
+  }
+  function start() { compute(); route(); }
+  async function reload() {
+    try { if (S.key) { S.data = await loadData(S.key); start(); } } catch (e) { alert(t('lk.offline')); }
+  }
+  window.addEventListener('hashchange', route);
+  let rt = null;
+  window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => S.redraw && S.redraw(), 150); });
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.installEvt = e; });
+  document.addEventListener('click', (e) => { const m = document.querySelector('.menu'); if (m && !m.classList.contains('hidden') && !e.target.closest('.menu') && !e.target.closest('.iconbtn')) m.classList.add('hidden'); });
+
+  async function boot() {
+    try { S.i18n = await (await fetch('i18n.json', { cache: 'no-cache' })).json(); } catch (e) { S.i18n = {}; }
+    document.title = t('app.title');
+    const key = await keyGet();
+    if (key) {
+      try { S.key = key; S.data = await loadData(key); start(); return; } catch (e) {
+        if (e && e.name === 'OperationError') await keyDel();
+        S.key = null; S.data = null;
+        renderLock(e && e.name === 'OperationError' ? '' : t('lk.offline'));
+        return;
+      }
+    }
+    renderLock();
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  window.__depot = { S, compute, overview, detail, route, t };
+  boot();
+})();

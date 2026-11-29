@@ -1,0 +1,76 @@
+name: update data
+
+on:
+  schedule:
+    - cron: '20 22 * * 1-5'   # weekdays after the US close: prices, euro quotes, EUR/USD, inbox
+    - cron: '35 6 * * 6'      # Saturday morning: the same plus analyst data
+  workflow_dispatch:
+    inputs:
+      analysts:
+        description: 'Also refresh analyst data'
+        type: boolean
+        default: false
+  push:
+    branches: [main]          # a code change: publish it, no data fetch
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: pip install --quiet --disable-pip-version-check yfinance cryptography pynacl > /dev/null
+
+      - name: Fetch and encrypt
+        env:
+          DEPOT_PASS: ${{ secrets.DEPOT_PASS }}
+          ANALYSTS: ${{ (github.event.schedule == '35 6 * * 6' || inputs.analysts) && 'true' || 'false' }}
+        run: python3 tools/fetch.py
+
+      - name: Commit
+        run: |
+          git config user.name "depot-bot"
+          git config user.email "depot-bot@users.noreply.github.com"
+          git add -A .
+          if git diff --cached --quiet; then
+            echo "nothing new"
+          else
+            git commit --quiet -m "data update"
+            git pull --quiet --rebase
+            git push --quiet
+          fi
+
+  deploy:
+    needs: update
+    if: always() && (needs.update.result == 'success' || needs.update.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: .
+
+      - id: deployment
+        uses: actions/deploy-pages@v5
