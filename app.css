@@ -131,3 +131,5 @@ dl { margin: 0; } dt { font-weight: 700; margin-top: 10px; } dd { margin: 2px 0 
 [dir='rtl'] .flipx { transform: scaleX(-1); display: inline-block; }
 .stack.sw { display: inline-flex; width: 12px; height: 12px; border-radius: 3px; vertical-align: middle; margin-inline-end: 5px; }
 .stack.sw span { width: 100%; }
+.card.install { border-color: var(--accent, #0f5c57); text-align: start; margin-top: 16px; }
+.card.install h3 { margin-top: 0; }

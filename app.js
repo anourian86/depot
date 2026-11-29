@@ -286,6 +286,31 @@
     return h('p', { class: 'foot' }, t('ft.updated') + ': ' + fdatetime(D.updated) + ' · ' + t('ft.news') + ': ' + fdate(D.news_checked) + '. ' + t('ft.note'));
   }
 
+  // ---------- install prompt ----------
+  function isInstalled() {
+    return window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  }
+  function installBox() {
+    if (isInstalled()) return null;
+    const ua = navigator.userAgent;
+    const ios = /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+    const box = h('div', { class: 'card install' },
+      h('h3', null, t('in.title')), h('p', { class: 'small muted' }, t('in.text')));
+    if (S.installEvt) {
+      box.append(h('button', { type: 'button', class: 'btn block', onclick: async () => {
+        const ev = S.installEvt; S.installEvt = null;
+        try { ev.prompt(); await ev.userChoice; } catch (e) { /* ignore */ }
+        refreshInstall();
+      } }, t('in.btn')));
+    } else {
+      box.append(h('p', { class: 'small' }, t(ios ? 'in.ios' : 'in.android')));
+    }
+    return box;
+  }
+  function refreshInstall() {
+    document.querySelectorAll('.install').forEach((el) => { const n = installBox(); if (n) el.replaceWith(n); else el.remove(); });
+  }
+
   // ---------- lock screen ----------
   function renderLock(msg) {
     document.documentElement.dir = S.lang === 'fa' ? 'rtl' : 'ltr';
@@ -306,11 +331,10 @@
         start();
       } catch (e3) { err.textContent = t('lk.offline'); btn.disabled = false; }
     } }, inp, h('label', null, rem, t('lk.remember')), btn, err);
-    const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.navigator.standalone;
     app.replaceChildren(h('div', { class: 'wrap' }, h('div', { class: 'lock' },
       h('div', { class: 'row', style: null }, langBtns()),
       h('img', { src: 'icons/icon-192.png', alt: '' }), h('h1', null, t('app.title')), h('p', { class: 'muted' }, t('lk.text')), form,
-      ios ? h('p', { class: 'small muted' }, t('lk.ios')) : null)));
+      installBox())));
     setTimeout(() => inp.focus(), 50);
   }
 
@@ -319,6 +343,8 @@
     const D = S.data, T = S.total;
     const view = h('main', { class: 'wrap' });
     const plFrac = T.pl / T.invested;
+    const ib = installBox();
+    if (ib) view.append(ib);
     view.append(card(null,
       h('div', { class: 'muted small' }, t('ov.value')),
       h('div', { class: 'big' }, money(T.value, 'EUR', 2)),
@@ -758,7 +784,8 @@
   window.addEventListener('hashchange', route);
   let rt = null;
   window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => S.redraw && S.redraw(), 150); });
-  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.installEvt = e; });
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.installEvt = e; refreshInstall(); });
+  window.addEventListener('appinstalled', () => { S.installEvt = null; refreshInstall(); });
   document.addEventListener('click', (e) => { const m = document.querySelector('.menu'); if (m && !m.classList.contains('hidden') && !e.target.closest('.menu') && !e.target.closest('.iconbtn')) m.classList.add('hidden'); });
 
   async function boot() {
