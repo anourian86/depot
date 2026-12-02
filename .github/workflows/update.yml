@@ -62,7 +62,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.first.outputs.page_url || steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -72,5 +72,13 @@ jobs:
         with:
           path: .
 
+      - id: first
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+
+      - if: steps.first.outcome == 'failure'
+        run: sleep 45
+
       - id: deployment
+        if: steps.first.outcome == 'failure'
         uses: actions/deploy-pages@v4

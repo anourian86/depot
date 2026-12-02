@@ -439,6 +439,7 @@
       h('div', { class: 'muted small' }, t('ov.value')),
       h('div', { class: 'big' }, money(T.value, 'EUR', 2)),
       h('p', null, t('ov.lead', { v: money(T.value, 'EUR', 0) }), ' ', chgMoney(T.pl), ' (', chg(plFrac), ')'),
+      h('p', { class: 'small muted' }, t('ft.updated') + ': ' + fdatetime(D.updated)),
       h('div', { class: 'kpis' },
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.invested')), h('div', { class: 'v' }, money(T.invested, 'EUR', 2))),
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.pl')), h('div', { class: 'v' }, chgMoney(T.pl), ' ', chg(plFrac))),
@@ -871,6 +872,18 @@
   async function reload() {
     try { if (S.key) { S.data = await loadData(S.key); start(); } } catch (e) { alert(t('lk.offline')); }
   }
+  // An installed app stays in memory for days: fetch fresh data whenever it comes back to the screen.
+  let lastLoad = Date.now();
+  async function refreshIfStale() {
+    if (!S.key || Date.now() - lastLoad < 10 * 60 * 1000) return;
+    try {
+      const d = await loadData(S.key); lastLoad = Date.now();
+      if (!S.data || d.updated !== S.data.updated) { S.data = d; start(); }
+    } catch (e) { /* offline: keep what is shown */ }
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshIfStale(); });
+  window.addEventListener('pageshow', refreshIfStale);
+  window.addEventListener('focus', refreshIfStale);
   window.addEventListener('hashchange', route);
   let rt = null;
   window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => S.redraw && S.redraw(), 150); });

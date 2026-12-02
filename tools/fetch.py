@@ -68,6 +68,28 @@ def yahoo_closes(yf, sym, period='15d'):
     return out
 
 
+def yahoo_live(yf, sym):
+    """Latest trade price and the trading day it belongs to (Europe/Berlin), or None."""
+    try:
+        with quiet():
+            df = yf.Ticker(sym).history(period='2d', interval='15m', auto_adjust=False)
+            fi = yf.Ticker(sym).fast_info
+            prev = float(fi['previousClose'])
+        if df is None or not len(df):
+            return None
+        idx = df.index[-1]
+        try:
+            idx = idx.tz_convert('Europe/Berlin')
+        except Exception:
+            pass
+        price = float(df['Close'].iloc[-1])
+        if not (ok(price) and ok(prev)):
+            return None
+        return {'price': price, 'prev': prev, 'day': idx.strftime('%Y-%m-%d')}
+    except Exception:
+        return None
+
+
 def analysts_update(yf, b, H):
     with quiet():
         return _analysts_update(yf, b, H)
@@ -218,7 +240,12 @@ def main():
                 rows = stooq_closes(sym, 7)
             except Exception:
                 rows = []
-        if len(rows) >= 2:
+        live = yahoo_live(yf, sym) if yf else None
+        if live and rows and live['day'] > rows[-1]['date']:
+            # the daily bar for today is not published yet: use the live price and yesterday's close
+            quotes.append({'symbol': sym, 'price': live['price'], 'previousClose': live['prev'], 'marketTime': live['day'] + 'T17:30:00Z'})
+            q_ok += 1
+        elif len(rows) >= 2:
             quotes.append({'symbol': sym, 'price': rows[-1]['close'], 'previousClose': rows[-2]['close'], 'marketTime': rows[-1]['date'] + 'T17:30:00Z'})
             q_ok += 1
         elif H.get('ccy') == 'USD' and len(fxs) >= 2 and len(b['series'].get(H['chart'], [])) >= 2:
