@@ -1,20 +1,24 @@
 {
- "last_run": "2026-12-05T07:50:11Z",
+ "last_run": "2026-12-07T23:25:27Z",
  "prices": {
   "ok": 3,
   "failed": 0,
   "checked_with_second_source": 0,
   "differ_over_1pct": 0
  },
- "fx": "ecb",
- "new_rows": 0,
+ "ideas": {
+  "ok": 14,
+  "failed": 0
+ },
+ "fx": "yahoo",
+ "new_rows": 7026,
  "euro_quotes": {
   "direct": 3,
-  "total": 3
+  "total": 3,
+  "tradegate": 3
  },
- "analysts_updated": 2,
  "inbox": {
-  "merged": 0,
+  "merged": 1,
   "unreadable": 0
  },
  "result": "ok"
