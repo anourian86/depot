@@ -124,6 +124,13 @@ table.lt td.sub { font-size: 12.5px; color: var(--muted); line-height: 1.35; pad
 table.lt tr.net td.sub { color: var(--fg); }
 table.lt tr.gh td { font-weight: 700; padding-top: 10px; border-bottom: 0; }
 table.lt tr.gh i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-inline-end: 6px; vertical-align: 0; }
+table.sell { margin-top: 8px; }
+table.sell td { padding: 7px 4px; }
+table.sell tr.total td { border-top: 2px solid var(--line); border-bottom: 0; }
+table.sell tr.total + tr.total td { border-top: 0; }
+.sellout .ranges, .card .seg { margin-bottom: 10px; }
+label.fld { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 0 2px; }
+input.num { width: 110px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); text-align: center; direction: ltr; font-variant-numeric: tabular-nums; }
 @media (max-width: 420px) {
   .wrap { padding-inline: 10px; }
   .card { padding: 14px 12px; }

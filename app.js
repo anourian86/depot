@@ -510,6 +510,7 @@
       h('div', { class: 'alloc' }, D.holdings.map((H) => { const s = h('span'); s.style.width = (S.calc[H.h].pos.weight * 100).toFixed(2) + '%'; s.style.background = hcolor(H.h); return s; })),
       h('div', { class: 'legend' }, D.holdings.map((H) => { const i = h('i'); i.style.background = hcolor(H.h); return h('span', null, i, H.short + ' ' + pct(S.calc[H.h].pos.weight * 100, 0)); })),
       h('p', null, t('ov.single') + ': ', h('b', { class: singles > 0.2 ? 'down' : 'up' }, pct(singles * 100, 0)), '. ', h('span', { class: 'muted' }, t('ov.single_note')))));
+    view.append(fold(t('sl.title'), ...sellParts()));
     const lt = longTermCard();
     view.append(fold(t('lt.title'), ...[...lt.childNodes].slice(1)));
     // overall suggestions
@@ -659,6 +660,75 @@
     }
     box.append(h('p', { class: 'small muted' }, t('id.check')));
     return box;
+  }
+  // ---------- selling now: rough result after German tax and N26 fees ----------
+  const SELL_FEE = 0.9; // N26: 0.90 € per order since 2 Sept 2026 (Go: 3, Metal: 10 free orders a month)
+  function taxOn(stockGain, etfGain, allow, church) {
+    // 25 % (+ 5.5 % Soli, + church tax if any) on the gain above the yearly allowance;
+    // equity ETFs count 70 % (Teilfreistellung); stock losses offset only stock gains.
+    const eg = 0.7 * etfGain;
+    let base, sLoss = 0, gLoss = 0;
+    if (stockGain < 0) { sLoss = -stockGain; base = Math.max(0, eg); if (eg < 0) gLoss = -eg; }
+    else if (eg < 0) { base = Math.max(0, stockGain + eg); if (stockGain + eg < 0) gLoss = -(stockGain + eg); }
+    else base = stockGain + eg;
+    const used = Math.min(Math.max(0, allow), base), kest = (base - used) / (4 + church);
+    return { tax: kest * (1 + 0.055 + church), used, sLoss, gLoss, base };
+  }
+  function sellParts() {
+    const D = S.data;
+    if (!S.sell) S.sell = { who: 'all', frac: 1 };
+    const cfg = { allow: 1000, church: 0 };
+    try { Object.assign(cfg, JSON.parse(localStorage.getItem('depot.tax') || '{}')); } catch (e) { /* ignore */ }
+    const save = () => { try { localStorage.setItem('depot.tax', JSON.stringify(cfg)); } catch (e) { /* ignore */ } };
+    const out = h('div', { class: 'sellout', 'aria-live': 'polite' });
+    const pick = (list, cur, cls, onPick) => {
+      const g = h('div', { class: cls, role: 'group' }, list.map(([v, lab]) => h('button', { type: 'button', 'aria-pressed': cur() === v ? 'true' : 'false',
+        onclick: (e) => { onPick(v); for (const b of g.children) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); calc(); } }, lab)));
+      return g;
+    };
+    const who = pick(D.holdings.map((H) => [H.h, H.short]).concat([['all', t('sl.all')]]), () => S.sell.who, 'ranges', (v) => { S.sell.who = v; });
+    const frac = pick([[0.25, pct(25, 0)], [0.5, pct(50, 0)], [0.75, pct(75, 0)], [1, pct(100, 0)]], () => S.sell.frac, 'seg', (v) => { S.sell.frac = v; });
+    const allowIn = h('input', { type: 'number', inputmode: 'numeric', min: '0', max: '2000', step: '50', value: String(cfg.allow), class: 'num', 'aria-label': t('sl.allow') });
+    allowIn.addEventListener('input', () => { const v = parseFloat(allowIn.value); cfg.allow = ok(v) ? Math.max(0, Math.min(2000, v)) : 0; save(); calc(); });
+    const church = pick([[0, t('sl.none')], [0.08, pct(8, 0)], [0.09, pct(9, 0)]], () => cfg.church, 'seg', (v) => { cfg.church = v; save(); });
+    const eur2 = (n) => money(n, 'EUR', 2);
+    const signed = (n) => h('span', { class: 'chg ' + tone(n) }, arrow(n) + eur2(Math.abs(n)));
+    function calc() {
+      const list = D.holdings.filter((H) => S.sell.who === 'all' || H.h === S.sell.who), f = S.sell.frac;
+      let get = 0, paid = 0, sg = 0, eg = 0;
+      const per = list.map((H) => {
+        const g1 = S.calc[H.h].pos.value * f, b1 = H.invested * f;
+        get += g1; paid += b1;
+        if (H.type === 'stock') sg += g1 - b1; else eg += g1 - b1;
+        return { H, n: H.shares * f, get: g1, gain: g1 - b1 };
+      });
+      const T = taxOn(sg, eg, cfg.allow, cfg.church), fee = SELL_FEE * list.length, net = get - T.tax - fee, res = net - paid;
+      const row = (k, v, cls) => h('tr', cls ? { class: cls } : null, h('td', null, t(k)), h('td', { class: 'n' }, v));
+      const minus = (v) => (v > 0.005 ? '− ' + eur2(v) : eur2(0));
+      const notes = [];
+      if (T.base > 0 && T.used >= T.base - 0.005) notes.push(t('sl.n.free'));
+      else if (T.used > 0) notes.push(t('sl.n.allow', { a: eur2(T.used) }));
+      if (T.sLoss > 0) notes.push(t('sl.n.sloss', { a: eur2(T.sLoss) }));
+      if (T.gLoss > 0) notes.push(t('sl.n.gloss', { a: eur2(T.gLoss) }));
+      if (list.some((H) => H.type !== 'stock') && Math.abs(eg) > 0.005) notes.push(t('sl.n.etf'));
+      notes.push(t('sl.n.time'), t('sl.n.approx'));
+      out.replaceChildren(
+        list.length === 1 ? h('p', { class: 'small muted' }, t('sl.shares') + ': ' + new Intl.NumberFormat(LOC[S.lang], { maximumFractionDigits: 3 }).format(per[0].n))
+          : h('div', { class: 'scroll' }, h('table', { class: 'mv' }, h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('sl.c.get')), h('th', { class: 'n' }, t('sl.c.gain')))),
+            h('tbody', null, per.map((p) => h('tr', null, h('td', null, p.H.short), h('td', { class: 'n' }, eur2(p.get)), h('td', { class: 'n' }, signed(p.gain))))))),
+        h('table', { class: 'sell' }, h('tbody', null,
+          row('sl.get', eur2(get)), row('sl.paid', eur2(paid)), row('sl.gain', signed(get - paid)),
+          row('sl.tax', minus(T.tax)), row('sl.fee', minus(fee)),
+          row('sl.net', eur2(net), 'total'), row('sl.res', [signed(res), ' ', chg(paid ? res / paid : null)], 'total'))),
+        h('ul', { class: 'list small' }, notes.map((x) => h('li', null, x))));
+    }
+    calc();
+    return [h('p', { class: 'small muted' }, t('sl.x')),
+      h('div', { class: 'small' }, t('sl.what') + ':'), who,
+      h('div', { class: 'small' }, t('sl.how') + ':'), frac, out,
+      h('details', null, h('summary', null, t('sl.set')),
+        h('label', { class: 'small fld' }, t('sl.allow'), allowIn), h('p', { class: 'small muted' }, t('sl.allow_x')),
+        h('div', { class: 'small' }, t('sl.church') + ':'), church, h('p', { class: 'small muted' }, t('sl.feex')))];
   }
   function sparkline(eur) {
     const W = 320, H = 46, div = h('div', { class: 'spark' });
