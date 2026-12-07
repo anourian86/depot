@@ -1,5 +1,5 @@
 /* Depot service worker: network first, cached copy when offline. */
-const CACHE = 'depot-v6';
+const CACHE = 'depot-v7';
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'i18n.json', 'key.json', 'data.enc', 'lib/d3.min.js', 'manifest.webmanifest',
   'fonts/Vazirmatn-Regular.woff2', 'fonts/Vazirmatn-Bold.woff2', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', (e) => {

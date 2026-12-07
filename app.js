@@ -14,8 +14,12 @@
     for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
     return e;
   };
-  const S = { lang: 'fa', i18n: {}, data: null, key: null, range: 252, calc: {}, installEvt: null, proj: false };
-  try { S.lang = localStorage.getItem('depot.lang') || 'fa'; S.proj = localStorage.getItem('depot.proj') === '1'; } catch (e) { /* private mode */ }
+  const S = { lang: 'fa', i18n: {}, data: null, key: null, range: 252, calc: {}, installEvt: null, proj: false,
+    layers: { sma50: false, sma200: true, chan: true, lv: true } };
+  try {
+    S.lang = localStorage.getItem('depot.lang') || 'fa'; S.proj = localStorage.getItem('depot.proj') === '1';
+    Object.assign(S.layers, JSON.parse(localStorage.getItem('depot.layers') || '{}'));
+  } catch (e) { /* private mode */ }
   const app = document.getElementById('app');
 
   // ---------- i18n and formatting ----------
@@ -493,7 +497,7 @@
     // ups and downs
     const rows = D.holdings.map((H) => { const p = S.calc[H.h].pos; return h('tr', null, h('td', null, h('a', { href: '#/h/' + H.h }, H.short)), h('td', { class: 'n' }, chg(p.r1d)), h('td', { class: 'n' }, chg(p.r1w)), h('td', { class: 'n' }, chg(p.r1m)), h('td', { class: 'n' }, chg(p.plPct))); });
     rows.push(h('tr', { class: 'total' }, h('td', null, t('mv.total')), h('td', { class: 'n' }, chg(T.r1d)), h('td', { class: 'n' }, chg(T.r1w)), h('td', { class: 'n' }, chg(T.r1m)), h('td', { class: 'n' }, chg(plFrac))));
-    view.append(card(t('ov.moves'), h('div', { class: 'scroll' }, h('table', null,
+    view.append(card(t('ov.moves'), h('div', { class: 'scroll' }, h('table', { class: 'mv' },
       h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('mv.today')), h('th', { class: 'n' }, t('mv.1w')), h('th', { class: 'n' }, t('mv.1m')), h('th', { class: 'n' }, t('mv.since')))),
       h('tbody', null, rows))), h('p', { class: 'small muted' }, t('mv.note'))));
     // holding cards
@@ -586,13 +590,14 @@
     box.append(h('div', { class: 'small' }, t('lt.monthly') + ':'), btns, body, chartEl, h('p', { class: 'small muted' }, t('lt.infl')), h('details', null, h('summary', null, t('lt.taxhow')), h('ul', { class: 'list small' }, ['lt.t1', 'lt.t2', 'lt.t3', 'lt.t4', 'lt.t5'].map((k) => h('li', null, t(k))))));
     const draw = () => {
       const R = simulate(S.monthly);
-      const tr = (lab, a) => h('tr', null, h('td', null, lab), ...a.map((x) => h('td', { class: 'n' }, money(x))));
-      const trb = (lab, a) => h('tr', { class: 'net' }, h('td', null, lab), ...a.map((x) => h('td', { class: 'n' }, h('b', null, money(x)))));
+      // phone-friendly: a short label column and three number columns; the two choices are group rows
+      const tr = (lab, a, strong) => h('tr', strong ? { class: 'net' } : null, h('td', { class: 'sub' }, lab), ...a.map((x) => h('td', { class: 'n' }, strong ? h('b', null, money(x)) : money(x))));
+      const grp = (k, ci) => { const i = h('i'); i.style.background = colorOf(ci); return h('tr', { class: 'gh' }, h('td', { colspan: 4 }, i, t(k))); };
       body.replaceChildren(...[60, 120, 240].map((mth) => h('div', null,
         h('h3', null, t('lt.years', { n: nf(mth / 12, 0) })),
-        h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('lt.bad')), h('th', { class: 'n' }, t('lt.mid')), h('th', { class: 'n' }, t('lt.good')))),
-          h('tbody', null, tr(t('lt.keep') + ' · ' + t('lt.pre'), R[mth].keep), trb(t('lt.keep') + ' · ' + t('lt.net'), R[mth].netK),
-            tr(t('lt.world') + ' · ' + t('lt.pre'), R[mth].world), trb(t('lt.world') + ' · ' + t('lt.net'), R[mth].netW)))),
+        h('div', { class: 'scroll' }, h('table', { class: 'lt' }, h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('lt.bad')), h('th', { class: 'n' }, t('lt.mid')), h('th', { class: 'n' }, t('lt.good')))),
+          h('tbody', null, grp('lt.keep', 0), tr(t('lt.pre'), R[mth].keep), tr(t('lt.net'), R[mth].netK, true),
+            grp('lt.world', 1), tr(t('lt.pre'), R[mth].world), tr(t('lt.net'), R[mth].netW, true)))),
         h('p', { class: 'small' }, t('lt.taxmid', { v: money(R[mth].taxMid) })),
         h('p', { class: 'small' }, t('lt.paid', { n: nf(mth / 12, 0), v: money(R[mth].paid) }) + ' ' + t('lt.loss', { n: nf(mth / 12, 0), a: pct(R[mth].lossK * 100, 0), b: pct(R[mth].lossW * 100, 0) })))),
         R[240].keep[1] < R[240].world[1] ? h('p', { class: 'now' }, t('lt.lesson')) : null);
@@ -603,25 +608,21 @@
     return box;
   }
   function fanChart(el, R) {
-    const vals = []; for (const b of R.band) vals.push(...b.k, ...b.w);
-    const W = el.clientWidth || 340, Hh = 230;
-    el.replaceChildren();
-    const svg = d3.select(el).append('svg').attr('width', W).attr('height', Hh).attr('role', 'img').attr('aria-label', t('lt.chart'));
-    const y = d3.scaleLinear().domain([0, d3.max(vals)]).nice().range([Hh - 24, 12]);
-    const fmtK = (v) => (v >= 1000 ? nf(v / 1000, 0) + (S.lang === 'fa' ? ' هزار' : 'k') : nf(v, 0));
-    let maxW = 0; const probe = svg.append('g').attr('class', 'axis');
-    for (const v of y.ticks(4)) { const n = probe.append('text').text(fmtK(v)).node(); maxW = Math.max(maxW, n.getComputedTextLength ? n.getComputedTextLength() : 30); }
-    probe.remove();
-    const m = { l: Math.ceil(maxW) + 8, r: 8 };
-    const x = d3.scaleLinear().domain([0, 20]).range([m.l, W - m.r]);
-    svg.append('g').attr('class', 'gridl').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(4).tickSize(-(W - m.l - m.r)).tickFormat(''));
-    svg.append('g').attr('class', 'axis').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(4).tickSize(0).tickPadding(5).tickFormat(fmtK)).call((g) => g.select('.domain').remove());
-    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${Hh - 24})`).call(d3.axisBottom(x).tickValues([0, 5, 10, 15, 20]).tickSizeOuter(0).tickFormat((v) => t('lt.years', { n: nf(v, 0) })));
-    for (const [key, ci] of [['w', 1], ['k', 0]]) {
-      svg.append('path').datum(R.band).attr('d', d3.area().x((b) => x(b.y)).y0((b) => y(b[key][0])).y1((b) => y(b[key][2]))).style('fill', colorOf(ci)).style('fill-opacity', 0.13);
-      svg.append('path').datum(R.band).attr('d', d3.line().x((b) => x(b.y)).y((b) => y(b[key][1]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', 2);
+    const vals = [0]; for (const b of R.band) vals.push(...b.k, ...b.w);
+    const fmtK = (v) => (Math.abs(v) >= 1000 ? nf(v / 1000, 0) + (S.lang === 'fa' ? ' هزار' : 'k') : nf(v, 0));
+    const ck = colorOf(0), cw = colorOf(1), end = R.band[R.band.length - 1];
+    const yrs = (v) => (v === 0 ? t('mv.today') : t('lt.years', { n: nf(v, 0) }));
+    const F = frame(el, 230, vals, fmtK, [0, 20], t('lt.chart'), { linear: true, xTicks: [0, 5, 10, 15, 20], xFmt: yrs, tagTexts: [fmtK(end.k[1]), fmtK(end.w[1])] });
+    const { svg, x, y } = F;
+    for (const [key, col] of [['w', cw], ['k', ck]]) {
+      svg.append('path').datum(R.band).attr('d', d3.area().x((b) => x(b.y)).y0((b) => y(b[key][0])).y1((b) => y(b[key][2]))).style('fill', col).style('fill-opacity', 0.13);
+      svg.append('path').datum(R.band).attr('d', d3.line().x((b) => x(b.y)).y((b) => y(b[key][1]))).style('fill', 'none').style('stroke', col).style('stroke-width', 2);
     }
-    const lg = h('div', { class: 'clegend' }, [['lt.keep', 0], ['lt.world', 1]].map(([k, ci]) => { const i = h('i'); i.style.borderTopColor = colorOf(ci); return h('span', null, i, t(k)); }), h('span', null, t('lt.chart')));
+    tags(F, [{ v: end.k[1], text: fmtK(end.k[1]), col: ck, fill: true }, { v: end.w[1], text: fmtK(end.w[1]), col: cw, fill: true }]);
+    const at = (b) => ({ t: b.y, title: yrs(b.y), items: [[t('lt.keep'), money(b.k[1]) + ' (' + fmtK(b.k[0]) + ' – ' + fmtK(b.k[2]) + ')', ck, true], [t('lt.world'), money(b.w[1]) + ' (' + fmtK(b.w[0]) + ' – ' + fmtK(b.w[2]) + ')', cw]], dots: [[b.k[1], ck], [b.w[1], cw]] });
+    F.ro.set(at(end));
+    scrub(F, (v) => at(R.band[Math.max(0, Math.min(R.band.length - 1, Math.round(v)))]));
+    const lg = h('div', { class: 'clegend' }, [['lt.keep', ck], ['lt.world', cw]].map(([k, col]) => { const i = h('i'); i.style.borderTopColor = col; return h('span', null, i, t(k)); }), h('span', null, t('lt.chart')));
     el.append(lg);
   }
   function watchCard() {
@@ -664,11 +665,12 @@
     if (!eur.length) return div;
     const x = d3.scaleLinear().domain([0, eur.length - 1]).range([2, W - 2]);
     const y = d3.scaleLinear().domain(d3.extent(eur, (r) => r[1])).nice().range([H - 3, 3]);
-    const up = eur[eur.length - 1][1] >= eur[0][1];
+    const ret = eur[eur.length - 1][1] / eur[0][1] - 1, col = getComputedStyle(document.documentElement).getPropertyValue(ret >= 0 ? '--up' : '--down').trim();
     const s = d3.select(div).append('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('preserveAspectRatio', 'none').attr('width', '100%').attr('height', H).attr('aria-hidden', 'true');
-    s.append('path').datum(eur).attr('d', d3.line().x((_, i) => x(i)).y((r) => y(r[1]))).attr('fill', 'none').attr('stroke-width', 2).attr('vector-effect', 'non-scaling-stroke')
-      .style('stroke', getComputedStyle(document.documentElement).getPropertyValue(up ? '--up' : '--down').trim());
-    return div;
+    s.append('path').datum(eur).attr('d', d3.area().x((_, i) => x(i)).y0(H).y1((r) => y(r[1]))).style('fill', col).style('fill-opacity', 0.1);
+    s.append('path').datum(eur).attr('d', d3.line().x((_, i) => x(i)).y((r) => y(r[1]))).attr('fill', 'none').attr('stroke-width', 2).attr('vector-effect', 'non-scaling-stroke').style('stroke', col);
+    // say what the little line covers
+    return h('div', null, div, h('div', { class: 'spcap small muted' }, t('p.3m') + ': ', chg(ret)));
   }
 
   // ---------- chart analysis (technical) ----------
@@ -735,22 +737,29 @@
   }
   function chartCard(H, m, extra) {
     const chartEl = h('div', { class: 'chart' });
-    const rangeBtns = h('div', { class: 'ranges', role: 'group', 'aria-label': t('d.range') }, [[63, 'd.3mo'], [126, 'd.6mo'], [252, 'd.1y'], [600, 'd.2y']].map(([n, k]) =>
-      h('button', { type: 'button', 'aria-pressed': S.range === n ? 'true' : 'false', onclick: (e) => { S.range = n; for (const b of rangeBtns.querySelectorAll('[data-r]')) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); S.redraw && S.redraw(); } }, t(k))));
-    for (const b of rangeBtns.children) b.setAttribute('data-r', '1');
-    if (m.proj) {
-      const projBtn = h('button', { type: 'button', 'aria-pressed': S.proj ? 'true' : 'false' }, t(S.proj ? 'd.proj_hide' : 'd.proj_show'));
-      projBtn.addEventListener('click', () => { S.proj = !S.proj; try { localStorage.setItem('depot.proj', S.proj ? '1' : '0'); } catch (e) { /* ignore */ } projBtn.textContent = t(S.proj ? 'd.proj_hide' : 'd.proj_show'); projBtn.setAttribute('aria-pressed', S.proj ? 'true' : 'false'); S.redraw && S.redraw(); });
-      rangeBtns.append(projBtn);
-    }
+    const redraw = () => S.redraw && S.redraw();
+    // time range: one compact segmented row
+    const seg = h('div', { class: 'seg', role: 'group', 'aria-label': t('d.range') }, [[63, 'd.3mo'], [126, 'd.6mo'], [252, 'd.1y'], [600, 'd.2y']].map(([n, k]) =>
+      h('button', { type: 'button', 'aria-pressed': S.range === n ? 'true' : 'false', onclick: (e) => { S.range = n; for (const b of seg.children) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); redraw(); } }, t(k))));
+    // the legend doubles as switches: tap a line to show or hide it (remembered on this phone)
     const sw = (col, dash) => { const e = h('i', { class: dash ? 'dash' : null }); e.style.borderTopColor = col; return e; };
-    const c = { box: h('section', { class: 'card' }, h('h2', null, t('ta.chart')), rangeBtns,
-      h('div', { class: 'clegend' },
-        h('span', null, sw(colorOf(0)), t('lg.close')), h('span', null, sw(colorOf(1)), t('lg.sma50')), h('span', null, sw(colorOf(2)), t('lg.sma200')),
-        h('span', null, sw(colorOf(0), true), t('lg.cont')), h('span', null, sw(cssv('--up'), true), t('lg.sup')), h('span', null, sw(cssv('--down'), true), t('lg.res'))),
-      chartEl, extra || null,
-      h('details', null, h('summary', null, t('ta.howto')), h('ul', { class: 'list small' }, ['ta.h1', 'ta.h2', 'ta.h3', 'ta.h4'].map((k) => h('li', null, t(k)))))), el: chartEl };
-    return c;
+    const chip = (label, sws, on, flip) => {
+      const b = h('button', { type: 'button', 'aria-pressed': on ? 'true' : 'false' }, sws, label);
+      b.addEventListener('click', () => { b.setAttribute('aria-pressed', flip() ? 'true' : 'false'); redraw(); });
+      return b;
+    };
+    const lay = (k) => () => { S.layers[k] = !S.layers[k]; try { localStorage.setItem('depot.layers', JSON.stringify(S.layers)); } catch (e) { /* ignore */ } return S.layers[k]; };
+    const chips = h('div', { class: 'chips', role: 'group', 'aria-label': t('lg.show') },
+      h('span', { class: 'fixed' }, sw(colorOf(0)), t('lg.close')),
+      chip(t('lg.sma200'), sw(colorOf(2)), S.layers.sma200, lay('sma200')),
+      chip(t('lg.sma50'), sw(colorOf(1)), S.layers.sma50, lay('sma50')),
+      chip(t('lg.chan'), sw(colorOf(0), true), S.layers.chan, lay('chan')),
+      chip(t('lg.levels'), [sw(cssv('--up'), true), sw(cssv('--down'), true)], S.layers.lv, lay('lv')),
+      m.proj ? chip(t('lg.fcst'), sw(colorOf(2), true), S.proj, () => { S.proj = !S.proj; try { localStorage.setItem('depot.proj', S.proj ? '1' : '0'); } catch (e) { /* ignore */ } return S.proj; }) : null);
+    const box = h('section', { class: 'card' }, h('h2', null, t('ta.chart')), seg, chartEl, chips,
+      h('p', { class: 'small muted hint' }, t('c.hint')), extra || null,
+      h('details', null, h('summary', null, t('ta.howto')), h('ul', { class: 'list small' }, ['ta.h1', 'ta.h2', 'ta.h3', 'ta.h4', 'ta.h5'].map((k) => h('li', null, t(k))))));
+    return { box, el: chartEl };
   }
   function detail(hid) {
     const D = S.data, H = D.holdings.find((x) => x.h === hid);
@@ -932,128 +941,205 @@
   }
 
   // ---------- charts ----------
+  // Phone-first: no text inside the plot except a few short reference labels. Values sit in coloured
+  // tags on the right-hand axis, and a read-out line above each chart shows the touched day.
   const cssv = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-  function frame(el, H, vals, yFmt, xDomain, label) {
-    const W = el.clientWidth || 340;
+  const narrow = (W) => W < 480;
+  const fshort = (iso) => fdate(iso, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const isoOf = (d) => d.toISOString().slice(0, 10);
+  const sep = () => (S.lang === 'fa' ? '، ' : ' · '); // a middle dot looks like the Persian zero
+  function readout(el) {
+    const box = h('div', { class: 'readout', dir: S.lang === 'fa' ? 'rtl' : 'ltr', 'aria-live': 'polite' });
+    el.append(box);
+    let base = null;
+    const show = (p) => {
+      if (!p) return;
+      box.replaceChildren(h('span', { class: 'rd' }, p.title), ...p.items.map(([lab, val, col, strong]) => {
+        const sw = col ? h('i') : null;
+        if (sw) sw.style.background = col;
+        return h('span', { class: 'ri' + (strong ? ' strong' : '') }, sw, lab + ' ', h('b', null, val));
+      }));
+    };
+    return { set: (p) => { base = p; show(p); }, show, reset: () => show(base) };
+  }
+  const textW = (svg, cls, list) => {
+    const g = svg.append('g').attr('class', cls);
+    let w = 0;
+    for (const s of list) { const n = g.append('text').text(s).node(); w = Math.max(w, n.getComputedTextLength ? n.getComputedTextLength() : s.length * 7); }
+    g.remove();
+    return w;
+  };
+  function frame(el, Hh, vals, yFmt, xDomain, label, opt = {}) {
     el.replaceChildren();
-    const svg = d3.select(el).append('svg').attr('width', W).attr('height', H).attr('role', 'img').attr('aria-label', label);
-    const y = d3.scaleLinear().domain(d3.extent(vals)).nice().range([H - 24, 20]);
-    let maxW = 0;
-    const probe = svg.append('g').attr('class', 'axis');
-    for (const v of y.ticks(5)) { const n = probe.append('text').text(yFmt(v)).node(); maxW = Math.max(maxW, n.getComputedTextLength ? n.getComputedTextLength() : 30); }
-    probe.remove();
-    const m = { l: Math.ceil(maxW) + 8, r: 8, t: 20, b: 24 };
-    const x = d3.scaleUtc().domain(xDomain).range([m.l, W - m.r]);
-    svg.append('g').attr('class', 'gridl').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(W - m.l - m.r)).tickFormat(''));
-    svg.append('g').attr('class', 'axis').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(5).tickSize(0).tickPadding(5).tickFormat(yFmt)).call((g) => g.select('.domain').remove());
-    const span = (xDomain[1] - xDomain[0]) / 2629800000, maxT = Math.max(2, Math.floor((W - m.l - m.r) / 58));
-    let k = 12; for (const c of [1, 2, 3, 6, 12]) { if (span / c <= maxT) { k = c; break; } }
-    const mon = months();
-    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - m.b})`)
-      .call(d3.axisBottom(x).tickValues(x.ticks(d3.utcMonth.every(k))).tickSizeOuter(0).tickFormat((d) => (d.getUTCMonth() === 0 ? nf(d.getUTCFullYear(), 0).replace(/[٬,.]/g, '') : mon[d.getUTCMonth()])));
-    return { svg, x, y, m, W, H };
+    const ro = readout(el);
+    const W = el.clientWidth || 340;
+    const svg = d3.select(el).append('svg').attr('width', W).attr('height', Hh).attr('role', 'img').attr('aria-label', label);
+    const nT = narrow(W) ? 4 : 5;
+    const m = { l: 4, r: 0, t: 18, b: 24 };
+    const y = d3.scaleLinear().domain(d3.extent(vals)).nice(nT).range([Hh - m.b, m.t]);
+    const yt = opt.yTicks || y.ticks(nT);
+    m.r = Math.ceil(Math.max(textW(svg, 'axis', yt.map(yFmt)) + 8, textW(svg, 'tag', opt.tagTexts || []) + 13)) + 2;
+    const x = (opt.linear ? d3.scaleLinear() : d3.scaleUtc()).domain(xDomain).range([m.l, W - m.r]);
+    svg.append('g').attr('class', 'gridl').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).tickValues(yt).tickSize(-(W - m.l - m.r)).tickFormat(''));
+    svg.append('g').attr('class', 'axis yax').attr('transform', `translate(${W - m.r},0)`).call(d3.axisRight(y).tickValues(yt).tickSize(0).tickPadding(6).tickFormat(yFmt)).call((g) => g.select('.domain').remove());
+    const xa = svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${Hh - m.b})`);
+    if (opt.linear) xa.call(d3.axisBottom(x).tickValues(opt.xTicks).tickSizeOuter(0).tickFormat(opt.xFmt));
+    else {
+      const span = (xDomain[1] - xDomain[0]) / 2629800000, maxT = Math.max(2, Math.floor((W - m.l - m.r) / 58));
+      let k = 12; for (const c of [1, 2, 3, 6, 12]) { if (span / c <= maxT) { k = c; break; } }
+      const mon = months();
+      xa.call(d3.axisBottom(x).tickValues(x.ticks(d3.utcMonth.every(k))).tickSizeOuter(0).tickFormat((d) => (d.getUTCMonth() === 0 ? nf(d.getUTCFullYear(), 0).replace(/[٬,.]/g, '') : mon[d.getUTCMonth()])));
+    }
+    // keep the outermost date labels inside the chart
+    xa.selectAll('.tick').each(function (d) {
+      const tx = this.querySelector('text'); if (!tx || !tx.getComputedTextLength) return;
+      const w = tx.getComputedTextLength(), cx = x(d);
+      if (cx - w / 2 < 0) tx.setAttribute('text-anchor', 'start'); else if (cx + w / 2 > W) tx.setAttribute('text-anchor', 'end');
+    });
+    return { svg, x, y, m, W, H: Hh, ro };
   }
   const label = (svg, x, y, s, anchor, cls) => svg.append('text').attr('class', 'anno' + (cls ? ' ' + cls : '')).attr('x', x).attr('y', y).attr('text-anchor', anchor || 'middle').text(s);
-  function hover(el, F, pick) {
-    const { svg, m, W, H } = F;
-    const rule = svg.append('line').attr('y1', m.t).attr('y2', H - m.b).style('stroke', cssv('--ref')).style('display', 'none');
-    const tip = h('div', { class: 'tip', dir: S.lang === 'fa' ? 'rtl' : 'ltr' });
-    el.append(tip);
-    const hide = () => { rule.style('display', 'none'); tip.style.display = 'none'; };
-    svg.append('rect').attr('x', m.l).attr('y', 0).attr('width', Math.max(0, W - m.l - m.r)).attr('height', H - m.b).style('fill', 'transparent').style('touch-action', 'pan-y')
-      .on('pointermove', (ev) => {
-        const p = pick(F.x.invert(d3.pointer(ev)[0]));
-        if (!p) return;
-        const cx = F.x(p.t);
-        rule.attr('x1', cx).attr('x2', cx).style('display', null);
-        tip.replaceChildren(h('b', null, p.title), p.lines.map(([a, b]) => h('div', null, a + ': ' + b)));
-        tip.style.display = 'block';
-        const tw = tip.offsetWidth;
-        tip.style.left = (cx + 10 + tw > W ? Math.max(0, cx - 10 - tw) : cx + 10) + 'px';
-      }).on('pointerleave', hide).on('pointercancel', hide);
+  // value tags on the right-hand axis; tags that would overlap are pushed apart and keep a thin connector
+  function tags(F, list) {
+    const { svg, y, m, W, H } = F, lo = 9, hi = H - m.b - 2, gap = 18, x0 = W - m.r + 3;
+    const it = list.filter((d) => ok(d.v)).map((d) => {
+      const raw = y(d.v), y0 = Math.max(lo, Math.min(hi, raw));
+      return Object.assign({}, d, { y0, yy: y0, text: (raw < lo ? '▲ ' : raw > hi ? '▼ ' : '') + d.text });
+    }).sort((a, b) => a.y0 - b.y0 || (b.fill ? 1 : 0) - (a.fill ? 1 : 0));
+    for (let i = 1; i < it.length; i++) it[i].yy = Math.max(it[i].yy, it[i - 1].yy + gap);
+    for (let i = it.length - 1; i >= 0; i--) { const lim = i === it.length - 1 ? hi : it[i + 1].yy - gap; if (it[i].yy > lim) it[i].yy = Math.max(lo, lim); }
+    // axis numbers hidden behind a tag would peek out around it: drop them
+    svg.selectAll('.yax .tick').each(function (v) { if (it.some((d) => Math.abs(y(v) - d.yy) < 12)) this.style.opacity = 0; });
+    for (const d of it) if (Math.abs(d.yy - d.y0) > 2) svg.append('path').attr('d', `M${W - m.r - 2},${d.y0}L${x0},${d.yy}`).style('fill', 'none').style('stroke', d.col).style('stroke-opacity', 0.6);
+    const bg = cssv('--panel');
+    for (const d of it) {
+      const g = svg.append('g').attr('class', 'tag').attr('transform', `translate(${x0},${d.yy})`);
+      const r = g.append('rect').attr('y', -8.5).attr('height', 17).attr('rx', 4);
+      const tx = g.append('text').attr('x', 5).attr('y', 4).text(d.text);
+      r.attr('width', (tx.node().getComputedTextLength ? tx.node().getComputedTextLength() : 30) + 10);
+      if (d.fill) { r.style('fill', d.col); tx.style('fill', bg); }
+      else { r.style('fill', bg).style('stroke', d.col).style('stroke-width', 1.2).style('stroke-dasharray', d.dash ? '3 2' : null); tx.style('fill', d.col); }
+    }
   }
+  // touch (or mouse) the chart to read any day; the read-out returns to the latest values afterwards
+  function scrub(F, pick) {
+    const { svg, m, W, H, ro } = F;
+    const rule = svg.append('line').attr('y1', m.t - 6).attr('y2', H - m.b).style('stroke', cssv('--fg')).style('stroke-opacity', 0.35).style('display', 'none');
+    const dots = svg.append('g').style('display', 'none');
+    let timer = null;
+    const hide = () => { clearTimeout(timer); rule.style('display', 'none'); dots.style('display', 'none'); ro.reset(); };
+    const at = (ev) => {
+      clearTimeout(timer);
+      const px = Math.max(m.l, Math.min(W - m.r, d3.pointer(ev, svg.node())[0]));
+      const p = pick(F.x.invert(px));
+      if (!p) return;
+      const cx = F.x(p.t);
+      rule.attr('x1', cx).attr('x2', cx).style('display', null);
+      dots.selectAll('*').remove();
+      for (const [v, col] of p.dots || []) if (ok(v)) dots.append('circle').attr('cx', cx).attr('cy', F.y(v)).attr('r', 4.5).style('fill', col).style('stroke', cssv('--panel')).style('stroke-width', 2);
+      dots.style('display', null);
+      ro.show(p);
+    };
+    svg.append('rect').attr('x', m.l).attr('y', 0).attr('width', Math.max(0, W - m.l - m.r)).attr('height', H - m.b).style('fill', 'transparent').style('touch-action', 'pan-y')
+      .on('pointerdown', at).on('pointermove', at)
+      .on('pointerup', (ev) => { if (ev.pointerType !== 'mouse') { clearTimeout(timer); timer = setTimeout(hide, 2500); } })
+      .on('pointerleave', (ev) => { if (ev.pointerType === 'mouse') hide(); })
+      .on('pointercancel', hide);
+  }
+  const fmtP = (v) => nf(v, Math.abs(v) < 20 ? 2 : Math.abs(v) < 200 ? 1 : 0);
   function priceChart(el, H, m) {
-    const rows = m.rows.slice(-S.range), last = rows[rows.length - 1], T = m.ta;
-    const showProj = S.proj && !!m.proj, proj = m.proj;
+    const rows = m.rows.slice(-S.range), last = rows[rows.length - 1], T = m.ta, Ly = S.layers;
+    const showProj = S.proj && !!m.proj, proj = m.proj, showCont = Ly.chan && !showProj;
     const A = S.data.analysts[H.h] || {};
-    const target = showProj && H.type === 'stock' && ok(A.tm) ? A.tm : null;
-    const t0 = rows[0].t, chan = T.chan.filter((c) => c.t >= t0), fut = T.fut;
-    const vals = [];
-    for (const r of rows) for (const k of ['close', 'sma50', 'sma200']) if (ok(r[k])) vals.push(r[k]);
-    for (const c of chan.concat(fut)) vals.push(c.lo, c.hi);
+    const t0 = rows[0].t, chan = T.chan.filter((c) => c.t >= t0), fut = T.fut, fe = fut[fut.length - 1];
+    const c0 = colorOf(0), c50 = colorOf(1), c200 = colorOf(2), cUp = cssv('--up'), cDn = cssv('--down');
     const lo0 = d3.min(rows, (r) => r.close), hi0 = d3.max(rows, (r) => r.close);
-    const levels = T.sup.map((p) => ['sup', p]).concat(T.res.map((p) => ['res', p])).filter(([, p]) => p > lo0 * 0.8 && p < hi0 * 1.25);
+    const vals = rows.map((r) => r.close);
+    for (const r of rows) { if (Ly.sma50 && ok(r.sma50)) vals.push(r.sma50); if (Ly.sma200 && ok(r.sma200)) vals.push(r.sma200); }
+    if (Ly.chan) for (const c of chan.concat(showCont ? fut : [])) vals.push(c.lo, c.hi);
+    const levels = Ly.lv ? T.sup.map((p) => ['sup', p]).concat(T.res.map((p) => ['res', p])).filter(([, p]) => p > lo0 * 0.8 && p < hi0 * 1.25) : [];
     for (const [, p] of levels) vals.push(p);
-    if (showProj) for (const p of proj) vals.push(p.low, p.high);
-    if (target) vals.push(target);
-    const Hh = 360;
+    if (showProj) for (const p of proj) vals.push(p.low, p.high, p.a, p.b);
+    const tgt = showProj && H.type === 'stock' && ok(A.tm) ? A.tm : null;
+    if (tgt && tgt <= d3.max(vals) * 1.15 && tgt >= d3.min(vals) * 0.85) vals.push(tgt);
+    // tags: latest price (filled), support / resistance, where the trend leads, forecast ends, analyst target
+    const tg = [{ v: last.close, text: fmtP(last.close), col: c0, fill: true }];
+    if (!showProj) for (const [kind, p] of levels) tg.push({ v: p, text: fmtP(p), col: kind === 'sup' ? cUp : cDn });
+    if (showCont) tg.push({ v: fe.mid, text: '~' + fmtP(fe.mid), col: c0, dash: true });
+    if (showProj) { const e = proj[12]; tg.push({ v: e.a, text: '~' + fmtP(e.a), col: c200, fill: true }, { v: e.b, text: '~' + fmtP(e.b), col: c50, fill: true }); }
+    if (tgt) tg.push({ v: tgt, text: '◎ ' + fmtP(tgt), col: cssv('--fg') });
     const xEnd = showProj ? proj[12].t : fut[fut.length - 1].t;
-    const F = frame(el, Hh, vals, (v) => nf(v, 0), [t0, xEnd], t('d.price'));
-    const { svg, x, y, m: mm, w: Wd } = F;
-    label(svg, mm.l - 4, 12, H.ccy === 'USD' ? t('u.usd') : H.ccy === 'EUR' ? t('u.eur') : H.ccy, 'end', 'muted');
-    const c0 = colorOf(0), cUp = cssv('--up'), cDn = cssv('--down');
-    // trend channel (last 6 months) and its continuation
-    const area = d3.area().x((c) => x(c.t)).y0((c) => y(c.lo)).y1((c) => y(c.hi));
-    svg.append('path').datum(chan).attr('d', area).style('fill', c0).style('fill-opacity', 0.07);
-    svg.append('path').datum(fut).attr('d', area).style('fill', c0).style('fill-opacity', 0.05);
-    for (const kk of ['lo', 'hi']) {
-      svg.append('path').datum(chan).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c[kk]))).style('fill', 'none').style('stroke', c0).style('stroke-opacity', 0.45).style('stroke-width', 1);
-      svg.append('path').datum(fut).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c[kk]))).style('fill', 'none').style('stroke', c0).style('stroke-opacity', 0.35).style('stroke-width', 1).style('stroke-dasharray', '2 4');
-    }
-    svg.append('path').datum(fut).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c.mid))).style('fill', 'none').style('stroke', c0).style('stroke-width', 2.2).style('stroke-dasharray', '7 5');
-    const fe = fut[fut.length - 1];
-    if (!showProj) label(svg, x(fe.t) - 2, y(fe.mid) - 8, t('c.cont') + ' ~' + money(fe.mid, H.ccy), 'end');
-    // support and resistance
-    const xr = x.range();
-    for (const [kind, p] of levels) {
-      const col = kind === 'sup' ? cUp : cDn;
-      svg.append('line').attr('x1', xr[0]).attr('x2', xr[1]).attr('y1', y(p)).attr('y2', y(p)).style('stroke', col).style('stroke-width', 1.4).style('stroke-dasharray', '5 4');
-      label(svg, xr[0] + 4, y(p) + (kind === 'sup' ? 13 : -5), t('lg.' + kind) + ' ' + money(p, H.ccy), S.lang === 'fa' ? 'start' : 'start', kind === 'sup' ? 'up' : 'down');
-    }
-    if (showProj) {
-      svg.append('path').datum(proj).attr('d', d3.area().x((p) => x(p.t)).y0((p) => y(p.low)).y1((p) => y(p.high))).style('fill', c0).style('fill-opacity', 0.06);
-      for (const [k, ci] of [['a', 2], ['b', 1]]) svg.append('path').datum(proj).attr('d', d3.line().x((p) => x(p.t)).y((p) => y(p[k]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', 2).style('stroke-dasharray', '6 4');
-      const e = proj[12];
-      const ya = y(e.a), yb = y(e.b), sep = Math.abs(ya - yb) < 14 ? (ya < yb ? -7 : 7) : 0;
-      label(svg, x(e.t) - 3, ya - 6 + sep, t('fc.tech') + ' ' + money(e.a, H.ccy), 'end');
-      label(svg, x(e.t) - 3, yb + 14 - sep, t('fc.fund') + ' ' + money(e.b, H.ccy), 'end');
-      if (target) {
-        svg.append('circle').attr('cx', x(e.t)).attr('cy', y(target)).attr('r', 5).style('fill', cssv('--panel')).style('stroke', cssv('--fg')).style('stroke-width', 1.5);
-        label(svg, x(e.t) - 9, y(target) + 4, t('c.target') + ' ' + money(target, 'USD'), 'end', 'muted');
+    const W0 = el.clientWidth || 340, Hh = narrow(W0) ? 300 : 360;
+    const F = frame(el, Hh, vals, (v) => nf(v, 0), [t0, xEnd], t('d.price'), { tagTexts: tg.map((d) => '▲ ' + d.text) });
+    const { svg, x, y, m: mm, W } = F;
+    const xr = [mm.l, W - mm.r];
+    // trend channel of the last 6 months and, after today, where it leads
+    if (Ly.chan) {
+      const area = d3.area().x((c) => x(c.t)).y0((c) => y(c.lo)).y1((c) => y(c.hi));
+      svg.append('path').datum(chan).attr('d', area).style('fill', c0).style('fill-opacity', 0.07);
+      for (const kk of ['lo', 'hi']) svg.append('path').datum(chan).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c[kk]))).style('fill', 'none').style('stroke', c0).style('stroke-opacity', 0.35).style('stroke-width', 1);
+      if (showCont) {
+        svg.append('path').datum(fut).attr('d', area).style('fill', c0).style('fill-opacity', 0.045);
+        svg.append('path').datum(fut).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c.mid))).style('fill', 'none').style('stroke', c0).style('stroke-width', 2).style('stroke-dasharray', '6 5');
       }
     }
-    svg.append('line').attr('x1', x(last.t)).attr('x2', x(last.t)).attr('y1', mm.t - 4).attr('y2', Hh - mm.b).style('stroke', cssv('--ref')).style('stroke-dasharray', '3 3');
-    label(svg, x(last.t), mm.t - 7, t('c.today'), 'middle', 'muted');
-    [['sma200', 2, 1.3], ['sma50', 1, 1.3], ['close', 0, 2]].forEach(([k, ci, w]) => svg.append('path').datum(rows)
-      .attr('d', d3.line().defined((r) => ok(r[k])).x((r) => x(r.t)).y((r) => y(r[k]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', w));
-    svg.append('circle').attr('cx', x(last.t)).attr('cy', y(last.close)).attr('r', 4.5).style('fill', c0);
-    label(svg, x(last.t) - 7, y(last.close) + 17, t('c.last') + ' ' + money(last.close, H.ccy), 'end');
+    for (const [kind, p] of levels) svg.append('line').attr('x1', xr[0]).attr('x2', xr[1]).attr('y1', y(p)).attr('y2', y(p))
+      .style('stroke', kind === 'sup' ? cUp : cDn).style('stroke-width', 1.2).style('stroke-opacity', 0.8).style('stroke-dasharray', '5 4');
+    if (showProj) {
+      svg.append('path').datum(proj).attr('d', d3.area().x((p) => x(p.t)).y0((p) => y(p.low)).y1((p) => y(p.high))).style('fill', c0).style('fill-opacity', 0.07);
+      for (const [k, col] of [['a', c200], ['b', c50]]) svg.append('path').datum(proj).attr('d', d3.line().x((p) => x(p.t)).y((p) => y(p[k]))).style('fill', 'none').style('stroke', col).style('stroke-width', 2).style('stroke-dasharray', '6 4');
+    }
+    svg.append('line').attr('x1', x(last.t)).attr('x2', x(last.t)).attr('y1', mm.t - 2).attr('y2', Hh - mm.b).style('stroke', cssv('--ref')).style('stroke-dasharray', '3 3');
+    label(svg, x(last.t), mm.t - 6, t('c.today'), 'middle', 'muted');
+    if (Ly.sma200) svg.append('path').datum(rows).attr('d', d3.line().defined((r) => ok(r.sma200)).x((r) => x(r.t)).y((r) => y(r.sma200))).style('fill', 'none').style('stroke', c200).style('stroke-width', 1.6);
+    if (Ly.sma50) svg.append('path').datum(rows).attr('d', d3.line().defined((r) => ok(r.sma50)).x((r) => x(r.t)).y((r) => y(r.sma50))).style('fill', 'none').style('stroke', c50).style('stroke-width', 1.4);
+    svg.append('path').datum(rows).attr('d', d3.line().x((r) => x(r.t)).y((r) => y(r.close))).style('fill', 'none').style('stroke', c0).style('stroke-width', 2).style('stroke-linejoin', 'round');
+    // thin guide from the latest price to its tag
+    svg.append('line').attr('x1', x(last.t)).attr('x2', xr[1]).attr('y1', y(last.close)).attr('y2', y(last.close)).style('stroke', c0).style('stroke-opacity', 0.55).style('stroke-dasharray', '1 3');
+    svg.append('circle').attr('cx', x(last.t)).attr('cy', y(last.close)).attr('r', 4.5).style('fill', c0).style('stroke', cssv('--panel')).style('stroke-width', 2);
+    tags(F, tg);
+    label(svg, W - mm.r + 6, Hh - 5, H.ccy === 'USD' ? t('u.usd') : H.ccy === 'EUR' ? t('u.eur') : H.ccy, 'start', 'muted');
+    if (showProj) {
+      const sw = (col, dash) => { const e = h('i', { class: dash ? 'dash' : null }); e.style.borderTopColor = col; return e; };
+      const band = h('i', { class: 'box' }); band.style.background = c0;
+      el.append(h('div', { class: 'clegend' }, h('span', null, sw(c200, true), t('lg.tech')), h('span', null, sw(c50, true), t('lg.fund')), h('span', null, band, t('lg.band')),
+        tgt ? h('span', null, '◎ ' + t('c.target')) : null));
+    }
+    // read-out: latest values, or the touched day
+    const items = (r) => [[t('lg.close'), money(r.close, H.ccy, 2), c0, true], Ly.sma50 && ok(r.sma50) ? [t('lg.sma50'), money(r.sma50, H.ccy, 2), c50] : null,
+      Ly.sma200 && ok(r.sma200) ? [t('lg.sma200'), money(r.sma200, H.ccy, 2), c200] : null].filter(Boolean);
+    const dayAt = (r) => ({ t: r.t, title: fshort(r.date), items: items(r), dots: [[r.close, c0]] });
+    F.ro.set({ t: last.t, title: fshort(last.date) + sep() + t('c.last'), items: items(last) });
     const bh = d3.bisector((r) => r.t).center, bp = d3.bisector((p) => p.t).center;
-    hover(el, F, (tt) => {
-      if (tt <= last.t) { const r = rows[bh(rows, tt)]; return r && { t: r.t, title: fdate(r.date), lines: [[t('lg.close'), money(r.close, H.ccy, 2)], [t('lg.sma50'), money(r.sma50, H.ccy, 2)], [t('lg.sma200'), money(r.sma200, H.ccy, 2)]] }; }
-      if (showProj) { const p = proj[bp(proj, tt)]; return p && { t: p.t, title: fdate(p.date) + ' (' + t('c.approx') + ')', lines: [[t('fc.tech'), money(p.a, H.ccy)], [t('fc.fund'), money(p.b, H.ccy)]] }; }
-      const c = fut[bp(fut, tt)]; return c && { t: c.t, title: t('c.approx'), lines: [[t('lg.cont'), money(c.mid, H.ccy)], [t('lg.chan'), money(c.lo, H.ccy) + ' – ' + money(c.hi, H.ccy)]] };
+    scrub(F, (tt) => {
+      if (tt <= last.t) return dayAt(rows[bh(rows, tt)]);
+      if (showProj) { const p = proj[bp(proj, tt)]; return { t: p.t, title: fshort(p.date) + sep() + t('c.approx'), items: [[t('fc.tech'), money(p.a, H.ccy), c200], [t('fc.fund'), money(p.b, H.ccy), c50], [t('lg.band'), money(p.low, H.ccy) + ' – ' + money(p.high, H.ccy)]], dots: [[p.a, c200], [p.b, c50]] }; }
+      if (showCont) { const c = fut[bp(fut, tt)]; return { t: c.t, title: fshort(isoOf(c.t)) + sep() + t('c.approx'), items: [[t('lg.cont'), money(c.mid, H.ccy), c0], [t('lg.chan'), money(c.lo, H.ccy) + ' – ' + money(c.hi, H.ccy)]], dots: [[c.mid, c0]] }; }
+      return dayAt(last);
     });
   }
   function smallChart(el, m, kind) {
-    const rows = m.rows.slice(-S.range).filter((r) => ok(kind === 'rsi' ? r.rsi : r.dd));
-    const field = kind === 'rsi' ? 'rsi' : 'dd';
-    const vals = rows.map((r) => r[field]).concat(kind === 'rsi' ? [0, 100] : [0, -25]);
-    const F = frame(el, 220, vals, kind === 'rsi' ? (v) => nf(v, 0) : (v) => pct(v, 0), [rows[0].t, rows[rows.length - 1].t], t(kind === 'rsi' ? 'd.rsi' : 'd.dd'));
+    const rsi = kind === 'rsi', field = rsi ? 'rsi' : 'dd';
+    const rows = m.rows.slice(-S.range).filter((r) => ok(r[field])), last = rows[rows.length - 1];
+    const vals = rows.map((r) => r[field]).concat(rsi ? [0, 100] : [0, -25]);
+    const yFmt = rsi ? (v) => nf(v, 0) : (v) => pct(v, 0);
+    const tagTxt = rsi ? nf(last.rsi, 0) : pct(last.dd, 0);
+    const W0 = el.clientWidth || 340;
+    const F = frame(el, narrow(W0) ? 200 : 220, vals, yFmt, [rows[0].t, last.t], t(rsi ? 'd.rsi' : 'd.dd'), { tagTexts: [tagTxt], yTicks: rsi ? [0, 30, 50, 70, 100] : null });
     const { svg, x, y, m: mm, W } = F;
     const c0 = colorOf(0);
-    if (kind === 'dd') svg.append('path').datum(rows).attr('d', d3.area().x((r) => x(r.t)).y0(y(0)).y1((r) => y(r.dd))).style('fill', c0).style('fill-opacity', 0.15);
-    const refs = kind === 'rsi' ? [[70, 'c.ob'], [30, 'c.os']] : [[-10, 'c.corr'], [-20, 'c.bear']];
-    for (const [v, k] of refs) {
+    if (!rsi) svg.append('path').datum(rows).attr('d', d3.area().x((r) => x(r.t)).y0(y(0)).y1((r) => y(r.dd))).style('fill', c0).style('fill-opacity', 0.15);
+    for (const [v, k] of rsi ? [[70, 'c.ob'], [30, 'c.os']] : [[-10, 'c.corr'], [-20, 'c.bear']]) {
       svg.append('line').attr('x1', mm.l).attr('x2', W - mm.r).attr('y1', y(v)).attr('y2', y(v)).style('stroke', cssv('--ref')).style('stroke-dasharray', '4 3');
       label(svg, mm.l + 4, y(v) - 4, t(k), 'start', 'muted');
     }
     svg.append('path').datum(rows).attr('d', d3.line().x((r) => x(r.t)).y((r) => y(r[field]))).style('fill', 'none').style('stroke', c0).style('stroke-width', 1.7);
-    const last = rows[rows.length - 1];
-    svg.append('circle').attr('cx', x(last.t)).attr('cy', y(last[field])).attr('r', 4).style('fill', c0);
-    label(svg, x(last.t) - 7, y(last[field]) + (kind === 'rsi' ? -8 : 16), t('c.nowv') + ': ' + (kind === 'rsi' ? nf(last.rsi, 0) : pct(Math.abs(last.dd), 0) + ' ' + t('c.below_high')), 'end');
+    svg.append('circle').attr('cx', x(last.t)).attr('cy', y(last[field])).attr('r', 4).style('fill', c0).style('stroke', cssv('--panel')).style('stroke-width', 2);
+    tags(F, [{ v: last[field], text: tagTxt, col: c0, fill: true }]);
+    const item = (r) => [rsi ? 'RSI' : t('c.below_high'), rsi ? nf(r.rsi, 0) : pct(Math.abs(r.dd), 1), c0, true];
+    F.ro.set({ t: last.t, title: fshort(last.date) + sep() + t('c.last'), items: [item(last)] });
     const bh = d3.bisector((r) => r.t).center;
-    hover(el, F, (tt) => { const r = rows[bh(rows, tt)]; return r && { t: r.t, title: fdate(r.date), lines: [[kind === 'rsi' ? 'RSI' : t('c.below_high'), kind === 'rsi' ? nf(r.rsi, 1) : pct(Math.abs(r.dd))]] }; });
+    scrub(F, (tt) => { const r = rows[bh(rows, tt)]; return { t: r.t, title: fshort(r.date), items: [item(r)], dots: [[r[field], c0]] }; });
   }
 
   // ---------- about ----------
