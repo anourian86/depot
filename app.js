@@ -583,7 +583,7 @@
   function longTermCard() {
     const box = card(t('lt.title'), h('p', { class: 'small muted' }, t('lt.x')));
     const body = h('div');
-    const opts = [0, 100, 130, 250, 500];
+    const opts = [0, 100, 250, 500];
     if (S.monthly == null) S.monthly = 0;
     const btns = h('div', { class: 'ranges', role: 'group', 'aria-label': t('lt.monthly') }, opts.map((v) => h('button', { type: 'button', 'aria-pressed': S.monthly === v ? 'true' : 'false',
       onclick: (e) => { S.monthly = v; for (const b of btns.children) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); draw(); } }, v === 0 ? t('lt.none') : money(v))));
