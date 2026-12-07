@@ -133,3 +133,30 @@ dl { margin: 0; } dt { font-weight: 700; margin-top: 10px; } dd { margin: 2px 0 
 .stack.sw span { width: 100%; }
 .card.install { border-color: var(--accent, #0f5c57); text-align: start; margin-top: 16px; }
 .card.install h3 { margin-top: 0; }
+/* v2: verdict, pull-to-refresh, ideas */
+html, body { overscroll-behavior-y: contain; }
+.anno.up { fill: var(--up); font-weight: 700; } .anno.down { fill: var(--down); font-weight: 700; }
+.lead { font-size: 15px; }
+.verdict { border-inline-start: 6px solid var(--warn); }
+.verdict.up { border-inline-start-color: var(--up); } .verdict.down { border-inline-start-color: var(--down); }
+.vhead { display: flex; align-items: center; gap: 14px; margin-bottom: 6px; }
+.varrow { display: inline-flex; align-items: center; justify-content: center; width: 52px; height: 52px; border-radius: 50%; font-size: 30px; font-weight: 700; background: var(--panel2); }
+.varrow.up { color: var(--up); } .varrow.down { color: var(--down); } .varrow.warn { color: var(--warn); }
+.varrow.sm { width: 28px; height: 28px; font-size: 17px; flex: none; }
+.vword { font-size: 22px; font-weight: 700; }
+.levels { background: var(--panel2); border-radius: 10px; padding: 8px 12px; margin: 8px 0; }
+.levels p { margin: 4px 0; }
+a.card.link { display: block; color: inherit; text-decoration: none; }
+.vline { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.fold > summary { cursor: pointer; list-style: none; display: flex; justify-content: space-between; align-items: center; }
+.fold > summary::after { content: '⌄'; color: var(--muted); font-size: 20px; }
+.fold[open] > summary::after { content: '⌃'; }
+.fold > summary::-webkit-details-marker { display: none; }
+.ftitle { font-size: 17px; font-weight: 700; }
+.fold[open] > summary { margin-bottom: 8px; }
+.witem { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); color: inherit; text-decoration: none; }
+.witem .nm { flex: 1; }
+.witem.off { opacity: .6; justify-content: space-between; }
+.ptr { position: fixed; top: 0; inset-inline: 0; height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--accent); color: var(--accent-fg); font-weight: 700; font-size: 14px; z-index: 50; transition: height .15s; }
+.ptr.on { height: 44px; }
+.pullhint { margin-top: -4px; }

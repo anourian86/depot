@@ -168,12 +168,50 @@ def _analysts_update(yf, b, H):
             b['changes'][H['h']] = rows
     except Exception:
         pass
+    key = os.environ.get('FINNHUB_KEY')
+    if key:
+        try:
+            rows = json.loads(http('https://finnhub.io/api/v1/stock/recommendation?symbol=%s&token=%s' % (H['chart'], key)))
+            if rows:
+                r = rows[0]
+                a['fh'] = {'sb': r.get('strongBuy', 0), 'b': r.get('buy', 0), 'h': r.get('hold', 0), 's': r.get('sell', 0), 'ss': r.get('strongSell', 0), 'period': r.get('period')}
+                changed = True
+        except Exception:
+            pass
     if changed:
         a['asof'] = datetime.date.today().isoformat()
     return changed
 
 
+QUOTES = os.path.join(ROOT, 'quotes.enc')
+
+
+def quotes_only():
+    """Every 30 minutes in market hours: latest prices for all symbols into the small quotes.enc."""
+    pw = passphrase()
+    b = decrypt(json.load(open(DATA)), pw)
+    import yfinance as yf
+    syms = []
+    for H in b['holdings']:
+        syms += [H['chart'], H.get('eur') or H['chart']]
+    syms += [W['sym'] for W in b.get('watch', [])] + ['EURUSD=X']
+    q, n = {}, 0
+    for sym in dict.fromkeys(syms):
+        live = yahoo_live(yf, sym)
+        if live:
+            q[sym] = {'p': round(live['price'], 6), 'pc': round(live['prev'], 6), 'd': live['day']}
+            n += 1
+    if not n:
+        print(json.dumps({'live': 0}))
+        return
+    now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    json.dump(encrypt({'t': now, 'q': q}, pw), open(QUOTES, 'w'))
+    print(json.dumps({'live': n, 'of': len(dict.fromkeys(syms))}))
+
+
 def main():
+    if os.environ.get('MODE') == 'quotes':
+        return quotes_only()
     pw = passphrase()
     b = decrypt(json.load(open(DATA)), pw)
     inbox.ensure_key(b)
@@ -211,6 +249,28 @@ def main():
         else:
             fail_n += 1
     status['prices'] = {'ok': ok_n, 'failed': fail_n, 'checked_with_second_source': checked, 'differ_over_1pct': mismatch}
+    # ideas list: full history the first time, then the last days
+    w_ok = w_fail = 0
+    for W in b.get('watch', []):
+        sym = W['sym']
+        have = len(b['series'].get(sym, []))
+        rows = []
+        if yf:
+            try:
+                rows = yahoo_closes(yf, sym, '2y' if have < 200 else '15d')
+            except Exception:
+                rows = []
+        if not rows:
+            try:
+                rows = stooq_closes(sym, 600 if have < 200 else 15)
+            except Exception:
+                rows = []
+        if rows:
+            candles += rows
+            w_ok += 1
+        else:
+            w_fail += 1
+    status['ideas'] = {'ok': w_ok, 'failed': w_fail}
     # 2. EUR/USD
     fx = []
     try:

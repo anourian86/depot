@@ -14,8 +14,8 @@
     for (const k of kids.flat(Infinity)) if (k != null && k !== false) e.append(k instanceof Node ? k : String(k));
     return e;
   };
-  const S = { lang: 'fa', i18n: {}, data: null, key: null, range: 252, calc: {}, installEvt: null, proj: true };
-  try { S.lang = localStorage.getItem('depot.lang') || 'fa'; S.proj = localStorage.getItem('depot.proj') !== '0'; } catch (e) { /* private mode */ }
+  const S = { lang: 'fa', i18n: {}, data: null, key: null, range: 252, calc: {}, installEvt: null, proj: false };
+  try { S.lang = localStorage.getItem('depot.lang') || 'fa'; S.proj = localStorage.getItem('depot.proj') === '1'; } catch (e) { /* private mode */ }
   const app = document.getElementById('app');
 
   // ---------- i18n and formatting ----------
@@ -130,10 +130,31 @@
     if (!k) throw new Error('nokey');
     return k;
   }
-  async function loadData(key) {
-    const env = await (await fetch('data.enc', { cache: 'no-cache' })).json();
+  async function openEnc(key, file) {
+    const r = await fetch(file + '?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new TypeError('missing ' + file);
+    const env = await r.json();
     const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(env.iv) }, key, b64(env.ct));
     return JSON.parse(new TextDecoder().decode(pt));
+  }
+  // live prices (every 30 minutes during market hours) are merged on top of the nightly data
+  function mergeLive(d, Q) {
+    if (!Q || !Q.q) return;
+    for (const [sym, q] of Object.entries(Q.q)) {
+      if (!ok(q.p)) continue;
+      const sr = d.series[sym];
+      if (sr && sr.length && q.d) {
+        const last = sr[sr.length - 1];
+        if (q.d > last[0]) sr.push([q.d, q.p]); else if (q.d === last[0]) last[1] = q.p;
+      }
+      if (ok(q.pc)) d.quotes[sym] = { p: q.p, pc: q.pc, t: Q.t };
+    }
+    d.live = Q.t;
+  }
+  async function loadData(key) {
+    const d = await openEnc(key, 'data.enc');
+    try { mergeLive(d, await openEnc(key, 'quotes.enc')); } catch (e) { /* no live prices yet */ }
+    return d;
   }
 
   // ---------- indicators ----------
@@ -277,6 +298,7 @@
       m.proj = proj;
       const e12 = proj[12];
       m.posRange = { low: m.pos.value * e12.low / L.close, mid: m.pos.value * e12.mid / L.close, high: m.pos.value * e12.high / L.close };
+      m.ta = ta(rows);
       S.calc[H.h] = m;
     }
     S.total = { value: total, prev: totalPrev, invested, pl: total - invested };
@@ -286,6 +308,14 @@
     S.total.r1w = okw ? total / w1 - 1 : null;
     S.total.r1m = okm ? total / m1 - 1 : null;
     for (const H of D.holdings) S.calc[H.h].pos.weight = S.calc[H.h].pos.value / total;
+    S.watch = (D.watch || []).map((W) => {
+      const sr = D.series[W.sym];
+      if (!sr || sr.length < 60) return { W, rows: null };
+      const rows = indicators(sr), n = rows.length, L = rows[n - 1];
+      const year = rows.slice(-252); let hi = year[0]; for (const r of year) if (r.close > hi.close) hi = r;
+      const base = rows[Math.max(0, n - 253)];
+      return { W, rows, last: L, high: hi, ta: ta(rows), ret1y: L.close / base.close - 1, ret1m: L.close / rows[Math.max(0, n - 22)].close - 1, proj: null };
+    });
   }
   function nfRaw(n) { return nf(n, 0); }
   const fmtUnit = (u, v, ccy) => {
@@ -328,7 +358,7 @@
     h('button', { type: 'button', 'aria-pressed': S.lang === l ? 'true' : 'false', onclick: () => setLang(l) }, lab)));
   function topbar() {
     const menu = h('div', { class: 'menu hidden', role: 'menu' },
-      h('button', { type: 'button', onclick: () => { menu.classList.add('hidden'); reload(); } }, t('mn.reload')),
+      h('button', { type: 'button', onclick: () => { menu.classList.add('hidden'); pullRefresh(); } }, t('mn.reload')),
       S.installEvt ? h('button', { type: 'button', onclick: async () => { menu.classList.add('hidden'); S.installEvt.prompt(); S.installEvt = null; } }, t('mn.install')) : null,
       h('button', { type: 'button', onclick: () => { menu.classList.add('hidden'); location.hash = '#/about'; } }, t('mn.about')),
       h('button', { type: 'button', onclick: async () => {
@@ -439,7 +469,8 @@
       h('div', { class: 'muted small' }, t('ov.value')),
       h('div', { class: 'big' }, money(T.value, 'EUR', 2)),
       h('p', null, t('ov.lead', { v: money(T.value, 'EUR', 0) }), ' ', chgMoney(T.pl), ' (', chg(plFrac), ')'),
-      h('p', { class: 'small muted' }, t('ft.updated') + ': ' + fdatetime(D.updated)),
+      h('p', { class: 'small muted' }, t('ft.updated') + ': ' + fdatetime(D.live && D.live > D.updated ? D.live : D.updated) + (D.live && D.live > D.updated ? ' · ' + t('ov.live') : '')),
+      h('p', { class: 'small muted pullhint' }, t('pr.hint')),
       h('div', { class: 'kpis' },
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.invested')), h('div', { class: 'v' }, money(T.invested, 'EUR', 2))),
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.pl')), h('div', { class: 'v' }, chgMoney(T.pl), ' ', chg(plFrac))),
@@ -450,36 +481,32 @@
     view.append(card(t('ov.moves'), h('div', { class: 'scroll' }, h('table', null,
       h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('mv.today')), h('th', { class: 'n' }, t('mv.1w')), h('th', { class: 'n' }, t('mv.1m')), h('th', { class: 'n' }, t('mv.since')))),
       h('tbody', null, rows))), h('p', { class: 'small muted' }, t('mv.note'))));
+    // holding cards
+    view.append(h('h2', null, t('ov.holdings')));
+    for (const H of D.holdings) view.append(holdingCard(H));
+    view.append(watchCard());
     // allocation
     const singles = D.holdings.filter((H) => H.type === 'stock').reduce((s, H) => s + S.calc[H.h].pos.weight, 0);
     view.append(card(t('ov.alloc'),
       h('div', { class: 'alloc' }, D.holdings.map((H) => { const s = h('span'); s.style.width = (S.calc[H.h].pos.weight * 100).toFixed(2) + '%'; s.style.background = hcolor(H.h); return s; })),
       h('div', { class: 'legend' }, D.holdings.map((H) => { const i = h('i'); i.style.background = hcolor(H.h); return h('span', null, i, H.short + ' ' + pct(S.calc[H.h].pos.weight * 100, 0)); })),
       h('p', null, t('ov.single') + ': ', h('b', { class: singles > 0.2 ? 'down' : 'up' }, pct(singles * 100, 0)), '. ', h('span', { class: 'muted' }, t('ov.single_note')))));
-    // holding cards
-    view.append(h('h2', null, t('ov.holdings')));
-    for (const H of D.holdings) view.append(holdingCard(H));
-    view.append(longTermCard());
-    view.append(ideasCard());
+    const lt = longTermCard();
+    view.append(fold(t('lt.title'), ...[...lt.childNodes].slice(1)));
     // overall suggestions
-    view.append(card(t('ov.advice'), h('ol', { class: 'list' }, (D.views.all || []).map((o) => h('li', null, tx(o))))));
+    view.append(fold(t('ov.advice'), h('ol', { class: 'list' }, (D.views.all || []).map((o) => h('li', null, tx(o))))));
     view.append(footer());
     return view;
   }
   function holdingCard(H) {
-    const m = S.calc[H.h], p = m.pos, sc = m.scores, v = (S.data.views[H.h] || {});
-    const svg = sparkline(m.eur.slice(-63));
-    const mini = h('div', { class: 'mini' },
-      [['m.short', sc.short, 'good'], ['m.long', sc.long, 'good'], ['m.risk', sc.risk, 'risk']].map(([k, s, kind]) => [h('span', null, t(k)), lamps(s, kind), scoreTxt(s, kind)]));
-    return h('section', { class: 'card hcard' },
-      h('div', { class: 'head' }, h('span', { class: 'name' }, H.name), h('span', { class: 'muted small' }, t('card.weight') + ' ' + pct(p.weight * 100, 0))),
-      h('div', { class: 'row' }, h('b', null, money(p.value, 'EUR', 2)), h('span', null, t('mv.since') + ': ', chgMoney(p.pl), ' ', chg(p.plPct)), h('span', null, t('mv.today') + ': ', chg(p.r1d))),
-      svg, mini,
-      h('p', null, t(sc.why) + (sc.whyRisk ? t(sc.whyRisk) : '')),
-      v.suggest ? h('div', { class: 'suggest' }, v.tag ? h('span', { class: 'chip ' + v.tag }, t('tag.' + v.tag)) : null, h('b', null, t('card.suggest') + ': '), tx(v.suggest)) : null,
-      h('p', { class: 'small muted' }, t('ov.range') + ': ' + t('ov.range_txt', { l: money(m.posRange.low), m: money(m.posRange.mid), h: money(m.posRange.high) })),
-      h('div', { class: 'mini' }, h('span', null, t('card.agree')), lamps(m.fc.agree, 'good'), h('span', { class: 'score ' + toneOf(m.fc.agree, 'good') }, t(m.fc.agree >= 6.5 ? 'w.high' : m.fc.agree >= 3.5 ? 'w.medium' : 'w.low'))),
-      h('a', { class: 'btn ghost', href: '#/h/' + H.h, role: 'button' }, t('card.open') + ' ', h('span', { class: 'flipx' }, '→')));
+    const m = S.calc[H.h], p = m.pos, v = (S.data.views[H.h] || {}), T = m.ta;
+    return h('a', { class: 'card hcard link', href: '#/h/' + H.h },
+      h('div', { class: 'head' }, h('span', { class: 'name' }, H.short), h('span', { class: 'muted small' }, pct(p.weight * 100, 0) + ' · ' + money(p.value, 'EUR', 0))),
+      h('div', { class: 'row' }, h('span', null, t('mv.today') + ' ', chg(p.r1d)), h('span', null, t('mv.since') + ' ', chg(p.plPct))),
+      sparkline(m.eur.slice(-63)),
+      h('div', { class: 'vline' }, h('span', { class: 'varrow sm ' + vTone(T.verdict) }, vArrow(T.verdict)), h('b', null, t('ta.v.' + T.verdict)), h('span', { class: 'muted small' }, ' · ' + t('ta.next_s'))),
+      h('p', { class: 'small' }, rTxt(T.reasons[0])),
+      v.tag ? h('div', { class: 'suggest' }, h('span', { class: 'chip ' + v.tag }, t('tag.' + v.tag))) : null);
   }
   function rng(seed) { return () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let z = Math.imul(seed ^ (seed >>> 15), 1 | seed); z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z; return ((z ^ (z >>> 14)) >>> 0) / 4294967296; }; }
   function simulate(monthly) {
@@ -556,6 +583,25 @@
     const lg = h('div', { class: 'clegend' }, [['lt.keep', 0], ['lt.world', 1]].map(([k, ci]) => { const i = h('i'); i.style.borderTopColor = colorOf(ci); return h('span', null, i, t(k)); }), h('span', null, t('lt.chart')));
     el.append(lg);
   }
+  function watchCard() {
+    const list = S.watch || [];
+    const box = card(t('w.title'), h('p', { class: 'small muted' }, t('w.intro')));
+    for (const cat of ['gold', 'region', 'sector', 'stock']) {
+      const items = list.filter((w) => w.W.cat === cat);
+      if (!items.length) continue;
+      box.append(h('h3', null, t('w.c.' + cat)));
+      for (const w of items) {
+        const W = w.W;
+        if (!w.rows) { box.append(h('div', { class: 'witem off' }, h('span', { class: 'nm' }, W.name), h('span', { class: 'small muted' }, t('w.nodata')))); continue; }
+        box.append(h('a', { class: 'witem', href: '#/w/' + W.id },
+          h('span', { class: 'varrow sm ' + vTone(w.ta.verdict), title: t('ta.v.' + w.ta.verdict) }, vArrow(w.ta.verdict)),
+          h('span', { class: 'nm' }, W.name, h('span', { class: 'small muted' }, ' · ' + tx(W.short))),
+          h('span', { class: 'n small' }, t('w.1y') + ' ', chg(w.ret1y, 0))));
+      }
+    }
+    box.append(h('p', { class: 'small muted' }, t('w.legend')));
+    return box;
+  }
   function ideasCard() {
     const D = S.data, T = S.total;
     const usNow = D.holdings.reduce((sum, H) => sum + S.calc[H.h].pos.value * (H.us == null ? 1 : H.us), 0) / T.value;
@@ -584,56 +630,112 @@
     return div;
   }
 
+  // ---------- chart analysis (technical) ----------
+  function ta(rows) {
+    const n = rows.length, L = rows[n - 1];
+    const N = Math.min(120, n), seg = rows.slice(-N);
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    seg.forEach((r, i) => { const y = Math.log(r.close); sx += i; sy += y; sxx += i * i; sxy += i * y; });
+    const b = (N * sxy - sx * sy) / (N * sxx - sx * sx), a = (sy - b * sx) / N;
+    const s = Math.sqrt(mean(seg.map((r, i) => (Math.log(r.close) - (a + b * i)) ** 2)));
+    const k = 1.6;
+    const chan = seg.map((r, i) => ({ t: r.t, mid: Math.exp(a + b * i), lo: Math.exp(a + b * i - k * s), hi: Math.exp(a + b * i + k * s) }));
+    const fut = [];
+    for (let j = 0; j <= 42; j += 3) { const i = N - 1 + j; fut.push({ t: new Date(L.t.getTime() + j * 1.45 * 86400000), mid: Math.exp(a + b * i), lo: Math.exp(a + b * i - k * s), hi: Math.exp(a + b * i + k * s) }); }
+    const slopeYr = Math.exp(b * 252) - 1;
+    // swing highs and lows of the last year, grouped into price levels
+    const yr = rows.slice(-260), W = 8, piv = [];
+    for (let i = W; i < yr.length - W; i++) {
+      const win = yr.slice(i - W, i + W + 1).map((r) => r.close), c = yr[i].close;
+      if (c === Math.max(...win) || c === Math.min(...win)) piv.push(c);
+    }
+    piv.push(Math.max(...yr.map((r) => r.close)), Math.min(...yr.map((r) => r.close)));
+    piv.sort((x, y) => x - y);
+    const lv = [];
+    for (const p of piv) { const g = lv[lv.length - 1]; if (g && p / g.p < 1.03) { g.p = (g.p * g.n + p) / (g.n + 1); g.n++; } else lv.push({ p, n: 1 }); }
+    const px = L.close;
+    const sup = lv.filter((x) => x.p < px * 0.99).sort((x, y) => y.p - x.p).slice(0, 2).map((x) => x.p);
+    const res = lv.filter((x) => x.p > px * 1.01).sort((x, y) => x.p - y.p).slice(0, 2).map((x) => x.p);
+    // verdict
+    const R = [];
+    let sc = 0;
+    if (ok(L.sma200)) { const d = (px / L.sma200 - 1) * 100; sc += d >= 0 ? 1 : -1; R.push({ k: d >= 0 ? 'ta.r.above200' : 'ta.r.below200', v: { p: Math.abs(d) }, w: 3 }); }
+    if (ok(L.sma50) && ok(L.sma200)) { const g = L.sma50 >= L.sma200; sc += g ? 1 : -1; R.push({ k: g ? 'ta.r.golden' : 'ta.r.death', w: 2 }); }
+    const sy2 = slopeYr * 100;
+    if (sy2 > 5) { sc += 1; R.push({ k: 'ta.r.up', v: { p: sy2 }, w: 2.5 }); } else if (sy2 < -5) { sc -= 1; R.push({ k: 'ta.r.down', v: { p: -sy2 }, w: 2.5 }); } else R.push({ k: 'ta.r.flat', w: 1 });
+    if (ok(L.macd) && ok(L.sig)) { const u = L.macd >= L.sig; sc += u ? 0.5 : -0.5; R.push({ k: u ? 'ta.r.macdup' : 'ta.r.macddn', w: 1.5 }); }
+    if (ok(L.rsi) && L.rsi < 30) { sc += 0.5; R.push({ k: 'ta.r.oversold', w: 4 }); }
+    if (ok(L.rsi) && L.rsi > 70) { sc -= 0.5; R.push({ k: 'ta.r.overbought', w: 4 }); }
+    const verdict = sc >= 1.5 ? 'up' : sc <= -1.5 ? 'down' : 'side';
+    const reasons = R.sort((x, y) => y.w - x.w).slice(0, 3);
+    const z = (Math.log(px) - (a + b * (N - 1))) / s;
+    return { chan, fut, slopeYr, sup, res, sc, verdict, reasons, z };
+  }
+  const rTxt = (r) => t(r.k, r.v ? { p: pct(r.v.p, 0) } : undefined);
+  const vArrow = (v) => (v === 'up' ? '↗' : v === 'down' ? '↘' : '→');
+  const vTone = (v) => (v === 'up' ? 'up' : v === 'down' ? 'down' : 'warn');
+  function verdictCard(ccy, T) {
+    const lv = [];
+    if (T.sup.length) lv.push(t(T.sup[1] ? 'ta.lv.sup' : 'ta.lv.sup1', { a: money(T.sup[0], ccy), b: T.sup[1] ? money(T.sup[1], ccy) : '' }));
+    if (T.res.length) lv.push(t(T.res[1] ? 'ta.lv.res' : 'ta.lv.res1', { a: money(T.res[0], ccy), b: T.res[1] ? money(T.res[1], ccy) : '' }));
+    return h('section', { class: 'card verdict ' + vTone(T.verdict) },
+      h('div', { class: 'vhead' }, h('span', { class: 'varrow ' + vTone(T.verdict), 'aria-hidden': 'true' }, vArrow(T.verdict)),
+        h('div', null, h('div', { class: 'small muted' }, t('ta.next')), h('div', { class: 'vword' }, t('ta.v.' + T.verdict)))),
+      h('ul', { class: 'list' }, T.reasons.map((r) => h('li', null, rTxt(r)))),
+      lv.length ? h('div', { class: 'levels' }, lv.map((x) => h('p', null, x))) : null,
+      h('p', { class: 'small muted' }, t('ta.note')));
+  }
+
   // ---------- detail ----------
+  function fold(title, ...kids) {
+    const d = h('details', { class: 'card fold' }, h('summary', null, h('span', { class: 'ftitle' }, title)), ...kids);
+    d.addEventListener('toggle', () => { if (d.open && S.redraw) requestAnimationFrame(S.redraw); });
+    return d;
+  }
+  function chartCard(H, m, extra) {
+    const chartEl = h('div', { class: 'chart' });
+    const rangeBtns = h('div', { class: 'ranges', role: 'group', 'aria-label': t('d.range') }, [[63, 'd.3mo'], [126, 'd.6mo'], [252, 'd.1y'], [600, 'd.2y']].map(([n, k]) =>
+      h('button', { type: 'button', 'aria-pressed': S.range === n ? 'true' : 'false', onclick: (e) => { S.range = n; for (const b of rangeBtns.querySelectorAll('[data-r]')) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); S.redraw && S.redraw(); } }, t(k))));
+    for (const b of rangeBtns.children) b.setAttribute('data-r', '1');
+    if (m.proj) {
+      const projBtn = h('button', { type: 'button', 'aria-pressed': S.proj ? 'true' : 'false' }, t(S.proj ? 'd.proj_hide' : 'd.proj_show'));
+      projBtn.addEventListener('click', () => { S.proj = !S.proj; try { localStorage.setItem('depot.proj', S.proj ? '1' : '0'); } catch (e) { /* ignore */ } projBtn.textContent = t(S.proj ? 'd.proj_hide' : 'd.proj_show'); projBtn.setAttribute('aria-pressed', S.proj ? 'true' : 'false'); S.redraw && S.redraw(); });
+      rangeBtns.append(projBtn);
+    }
+    const sw = (col, dash) => { const e = h('i', { class: dash ? 'dash' : null }); e.style.borderTopColor = col; return e; };
+    const c = { box: h('section', { class: 'card' }, h('h2', null, t('ta.chart')), rangeBtns,
+      h('div', { class: 'clegend' },
+        h('span', null, sw(colorOf(0)), t('lg.close')), h('span', null, sw(colorOf(1)), t('lg.sma50')), h('span', null, sw(colorOf(2)), t('lg.sma200')),
+        h('span', null, sw(colorOf(0), true), t('lg.cont')), h('span', null, sw(cssv('--up'), true), t('lg.sup')), h('span', null, sw(cssv('--down'), true), t('lg.res'))),
+      chartEl, extra || null,
+      h('details', null, h('summary', null, t('ta.howto')), h('ul', { class: 'list small' }, ['ta.h1', 'ta.h2', 'ta.h3', 'ta.h4'].map((k) => h('li', null, t(k)))))), el: chartEl };
+    return c;
+  }
   function detail(hid) {
     const D = S.data, H = D.holdings.find((x) => x.h === hid);
     if (!H) { location.hash = '#/'; return h('main'); }
-    const m = S.calc[hid], p = m.pos, sc = m.scores, L = m.last, f = D.facts[hid] || {}, v = D.views[hid] || {};
+    const m = S.calc[hid], p = m.pos, v = D.views[hid] || {};
     const view = h('main', { class: 'wrap' });
     view.append(h('a', { class: 'btn ghost back', href: '#/', role: 'button' }, h('span', { class: 'flipx' }, '←'), ' ' + t('nav.back')));
     view.append(h('h1', null, H.name));
-    view.append(h('p', null, t('t.lead', { n: H.short, p: money(L.close, H.ccy, 2), d: pct(m.below) }) + ' ' + t(sc.why) + (sc.whyRisk ? t(sc.whyRisk) : '')));
-    // position
+    view.append(h('p', { class: 'lead' }, h('b', null, money(m.last.close, H.ccy, 2)), ' · ', t('mv.today') + ' ', chg(p.r1d), ' · ', t('mv.since') + ' ', chg(p.plPct)));
+    view.append(verdictCard(H.ccy, m.ta));
+    const cc = chartCard(H, m);
+    view.append(cc.box);
     view.append(card(t('d.position'),
       h('div', { class: 'kpis' },
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('d.pos_value')), h('div', { class: 'v' }, money(p.value, 'EUR', 2))),
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('d.pos_pl')), h('div', { class: 'v' }, chgMoney(p.pl), ' ', chg(p.plPct))),
-        h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('mv.today')), h('div', { class: 'v' }, chg(p.r1d))),
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('card.weight')), h('div', { class: 'v' }, pct(p.weight * 100, 0)))),
-      h('p', { class: 'small muted' }, t('d.position_txt', { s: nf(H.shares, 4), a: money(H.avg, 'EUR', 2) }) + ' · ' + t('ov.range') + ': ' + t('ov.range_txt', { l: money(m.posRange.low), m: money(m.posRange.mid), h: money(m.posRange.high) })),
       v.suggest ? h('div', { class: 'suggest' }, v.tag ? h('span', { class: 'chip ' + v.tag }, t('tag.' + v.tag)) : null, h('b', null, t('card.suggest') + ': '), tx(v.suggest)) : null));
-    // 30-second summary
-    const meter = (k, s, kind, hint) => h('div', { class: 'meter' }, h('div', { class: 'lbl' }, t(k)), h('div', { class: 'hint' }, t(hint)),
-      h('div', { class: 'bar' }, lamps(s, kind, true), scoreTxt(s, kind)), h('div', { class: 'hint' }, wordOf(s, kind)));
-    const ins = D.insights[hid] || [];
-    const nextE = f.next_earnings;
-    view.append(card(t('d.summary'),
-      h('div', { class: 'meters' }, meter('m.short', sc.short, 'good', 'm.short_hint'), meter('m.long', sc.long, 'good', 'm.long_hint'), meter('m.risk', sc.risk, 'risk', 'm.risk_hint')),
-      h('h3', null, t('d.risks')), h('ul', { class: 'list' }, ins.filter((i) => i.t === 'risk').map((i) => h('li', null, h('b', null, tx(i.ti) + ': '), tx(i.tx)))),
-      h('h3', null, t('d.opps')), h('ul', { class: 'list' }, ins.filter((i) => i.t === 'opp').map((i) => h('li', null, h('b', null, tx(i.ti) + ': '), tx(i.tx)))),
-      nextE ? h('p', { class: 'small muted' }, t('d.next_earn') + ' ' + fdate(String(nextE).slice(0, 10))) : null));
-    view.append(sourcesCard(H));
-    view.append(forecastCard(H, m));
-    // price chart
-    const chartEl = h('div', { class: 'chart' });
-    const e12 = m.proj[12];
-    const rangeBtns = h('div', { class: 'ranges', role: 'group', 'aria-label': t('d.range') }, [[63, 'd.3mo'], [126, 'd.6mo'], [252, 'd.1y'], [600, 'd.2y']].map(([n, k]) =>
-      h('button', { type: 'button', 'aria-pressed': S.range === n ? 'true' : 'false', onclick: (e) => { S.range = n; for (const b of rangeBtns.children) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); drawAll(); } }, t(k))));
-    const swatch = (i, dash) => { const e = h('i', { class: dash ? 'dash' : null }); e.style.borderTopColor = colorOf(i); return e; };
-    const projBtn = h('button', { type: 'button', 'aria-pressed': S.proj ? 'true' : 'false' }, t(S.proj ? 'd.proj_hide' : 'd.proj_show'));
-    projBtn.addEventListener('click', () => { S.proj = !S.proj; try { localStorage.setItem('depot.proj', S.proj ? '1' : '0'); } catch (e) { /* ignore */ } projBtn.textContent = t(S.proj ? 'd.proj_hide' : 'd.proj_show'); projBtn.setAttribute('aria-pressed', S.proj ? 'true' : 'false'); rangeTxt.classList.toggle('hidden', !S.proj); drawAll(); });
-    rangeBtns.append(projBtn);
-    const rangeTxt = h('p', { class: S.proj ? null : 'hidden' }, t('d.range_txt2', { d: fdate(e12.date), a: money(e12.a, H.ccy), b: money(e12.b, H.ccy), l: money(e12.low, H.ccy), h: money(e12.high, H.ccy) }));
-    view.append(card(t('d.price'), h('p', { class: 'small muted' }, t('d.price_x')), rangeBtns,
-      h('div', { class: 'clegend' }, h('span', null, swatch(0), t('lg.close')), h('span', null, swatch(1), t('lg.sma50')), h('span', null, swatch(2), t('lg.sma200')), h('span', null, swatch(2, true), t('lg.tech')), h('span', null, swatch(1, true), t('lg.fund'))),
-      chartEl,
-      rangeTxt,
-      nowBox(m, ['vs200', 's50v200']),
-      h('details', null, h('summary', null, t('d.howto')), h('ul', { class: 'list small' }, ['d.howto1', 'd.howto2b', 'd.howto3', 'd.howto4'].map((k) => h('li', null, t(k)))))));
-    const rsiEl = h('div', { class: 'chart' }), ddEl = h('div', { class: 'chart' });
-    view.append(card(t('d.rsi'), h('p', { class: 'small muted' }, t('d.rsi_x')), rsiEl, nowBox(m, ['rsi', 'macd'])));
-    view.append(card(t('d.dd'), h('p', { class: 'small muted' }, t('d.dd_x')), ddEl, nowBox(m, ['high'])));
-    // signals
+    // news: latest 3 open, rest folded
+    const news = (D.news[hid] || []).slice().sort((a, b) => (a.d < b.d ? 1 : -1));
+    const nitem = (n) => h('div', { class: 'news' },
+      h('div', { class: 'meta' }, fdate(n.d) + ' · ', /^https?:\/\//.test(n.u) ? h('a', { href: n.u, target: '_blank', rel: 'noopener noreferrer' }, n.s) : n.s),
+      h('div', null, h('b', null, tx(n.mn))), h('div', { class: 'ev' }, t('news.label') + ': ' + tx(n.ev)));
+    view.append(card(t('d.news'), h('p', { class: 'small muted' }, t('ft.news') + ': ' + fdate(D.news_checked)), news.slice(0, 3).map(nitem),
+      news.length > 3 ? h('details', null, h('summary', null, t('d.news_more', { n: nf(news.length - 3, 0) })), news.slice(3).map(nitem)) : null));
+    // everything else folded
     const sigBox = h('div');
     for (const g of ['short', 'long', 'risk']) {
       const list = m.signals.filter((s) => s.g === g);
@@ -645,17 +747,46 @@
         h('div', { class: 'sc' }, lamps(s.score, kind), scoreTxt(s.score, kind)),
         h('div', null, textOf(s.note)), h('div', { class: 'nx' }, textOf(s.next))));
     }
-    view.append(card(t('d.signals'), h('p', { class: 'small muted' }, t('d.signals_x')), h('div', { class: 'small muted' }, t('th.meaning')), sigBox));
-    // news
-    const news = (D.news[hid] || []).slice().sort((a, b) => (a.d < b.d ? 1 : -1));
-    view.append(card(t('d.news'), h('p', { class: 'small muted' }, t('d.news_x') + ' ' + t('ft.news') + ': ' + fdate(D.news_checked) + '.'),
-      news.map((n) => h('div', { class: 'news' },
-        h('div', { class: 'meta' }, fdate(n.d) + ' · ' + tx(D.kinds[n.k]) + ' · ', /^https?:\/\//.test(n.u) ? h('a', { href: n.u, target: '_blank', rel: 'noopener noreferrer' }, n.s) : n.s),
-        h('div', null, tx(n.mn)), h('div', { class: 'ev' }, t('news.label') + ': ' + tx(n.ev))))));
+    const src = sourcesCard(H);
+    if (src.tagName === 'SECTION') view.append(fold(t('d.sources'), ...[...src.childNodes].slice(1)));
+    const fc = forecastCard(H, m);
+    view.append(fold(t('fc.title'), ...[...fc.childNodes].slice(1)));
+    const rsiEl = h('div', { class: 'chart' }), ddEl = h('div', { class: 'chart' });
+    view.append(fold(t('d.rsi'), h('p', { class: 'small muted' }, t('d.rsi_x')), rsiEl, nowBox(m, ['rsi', 'macd'])));
+    view.append(fold(t('d.dd'), h('p', { class: 'small muted' }, t('d.dd_x')), ddEl, nowBox(m, ['high'])));
+    view.append(fold(t('d.signals'), h('p', { class: 'small muted' }, t('d.signals_x')), sigBox));
+    const ins = D.insights[hid] || [];
+    view.append(fold(t('d.risks') + ' / ' + t('d.opps'),
+      h('h3', null, t('d.risks')), h('ul', { class: 'list' }, ins.filter((i) => i.t === 'risk').map((i) => h('li', null, h('b', null, tx(i.ti) + ': '), tx(i.tx)))),
+      h('h3', null, t('d.opps')), h('ul', { class: 'list' }, ins.filter((i) => i.t === 'opp').map((i) => h('li', null, h('b', null, tx(i.ti) + ': '), tx(i.tx))))));
     view.append(moreDetails(H));
     view.append(glossary());
     view.append(footer());
-    const drawAll = () => { priceChart(chartEl, H, m); smallChart(rsiEl, m, 'rsi'); smallChart(ddEl, m, 'dd'); };
+    const drawAll = () => { priceChart(cc.el, H, m); if (rsiEl.isConnected && rsiEl.closest('details').open) smallChart(rsiEl, m, 'rsi'); if (ddEl.isConnected && ddEl.closest('details').open) smallChart(ddEl, m, 'dd'); };
+    requestAnimationFrame(drawAll);
+    S.redraw = drawAll;
+    return view;
+  }
+  function watchDetail(id) {
+    const w = (S.watch || []).find((x) => x.W.id === id);
+    if (!w || !w.rows) { location.hash = '#/'; return h('main'); }
+    const W = w.W, H = { h: 'w_' + W.id, ccy: W.ccy, type: 'watch', name: W.name };
+    const view = h('main', { class: 'wrap' });
+    view.append(h('a', { class: 'btn ghost back', href: '#/', role: 'button' }, h('span', { class: 'flipx' }, '←'), ' ' + t('nav.back')));
+    view.append(h('h1', null, W.name));
+    view.append(h('p', { class: 'lead' }, h('b', null, money(w.last.close, W.ccy, 2)), ' · ', t('w.1m') + ' ', chg(w.ret1m), ' · ', t('w.1y') + ' ', chg(w.ret1y)));
+    view.append(h('p', null, tx(W.what)));
+    view.append(verdictCard(W.ccy, w.ta));
+    const cc = chartCard(H, w);
+    view.append(cc.box);
+    view.append(card(t('w.facts'), h('ul', { class: 'list' },
+      h('li', null, t('w.cat') + ': ' + t('w.c.' + W.cat)),
+      W.isin ? h('li', { dir: 'ltr' }, 'ISIN ' + W.isin + ' · ' + W.ticker) : h('li', { dir: 'ltr' }, W.ticker),
+      ok(W.ter) ? h('li', null, t('w.cost') + ' ' + pct(W.ter, 2)) : h('li', null, t('w.single')),
+      W.src ? h('li', null, h('a', { href: W.src, target: '_blank', rel: 'noopener noreferrer' }, t('w.more'))) : null),
+      h('p', { class: 'small muted' }, t('w.note'))));
+    view.append(footer());
+    const drawAll = () => priceChart(cc.el, H, w);
     requestAnimationFrame(drawAll);
     S.redraw = drawAll;
     return view;
@@ -784,47 +915,66 @@
       }).on('pointerleave', hide).on('pointercancel', hide);
   }
   function priceChart(el, H, m) {
-    const rows = m.rows.slice(-S.range), proj = m.proj, last = rows[rows.length - 1];
+    const rows = m.rows.slice(-S.range), last = rows[rows.length - 1], T = m.ta;
+    const showProj = S.proj && !!m.proj, proj = m.proj;
     const A = S.data.analysts[H.h] || {};
-    const target = S.proj && H.type === 'stock' && ok(A.tm) ? A.tm : null;
+    const target = showProj && H.type === 'stock' && ok(A.tm) ? A.tm : null;
+    const t0 = rows[0].t, chan = T.chan.filter((c) => c.t >= t0), fut = T.fut;
     const vals = [];
     for (const r of rows) for (const k of ['close', 'sma50', 'sma200']) if (ok(r[k])) vals.push(r[k]);
-    if (S.proj) for (const p of proj) vals.push(p.low, p.high);
+    for (const c of chan.concat(fut)) vals.push(c.lo, c.hi);
+    const lo0 = d3.min(rows, (r) => r.close), hi0 = d3.max(rows, (r) => r.close);
+    const levels = T.sup.map((p) => ['sup', p]).concat(T.res.map((p) => ['res', p])).filter(([, p]) => p > lo0 * 0.8 && p < hi0 * 1.25);
+    for (const [, p] of levels) vals.push(p);
+    if (showProj) for (const p of proj) vals.push(p.low, p.high);
     if (target) vals.push(target);
-    const Hh = 340;
-    const F = frame(el, Hh, vals, (v) => nf(v, 0), [rows[0].t, S.proj ? proj[12].t : last.t], t('d.price'));
-    const { svg, x, y, m: mm } = F;
-    label(svg, mm.l - 4, 12, H.ccy === 'USD' ? t('u.usd') : t('u.eur'), 'end', 'muted');
-    const c0 = colorOf(0);
-    if (S.proj) {
-    svg.append('path').datum(proj).attr('d', d3.area().x((p) => x(p.t)).y0((p) => y(p.low)).y1((p) => y(p.high))).style('fill', c0).style('fill-opacity', 0.09);
-    for (const k of ['low', 'high']) svg.append('path').datum(proj).attr('d', d3.line().x((p) => x(p.t)).y((p) => y(p[k]))).style('fill', 'none').style('stroke', c0).style('stroke-width', 1.1).style('stroke-dasharray', '2 4');
-    for (const [k, ci] of [['a', 2], ['b', 1]]) svg.append('path').datum(proj).attr('d', d3.line().x((p) => x(p.t)).y((p) => y(p[k]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', 2).style('stroke-dasharray', '6 4');
-    const e = proj[12];
-    label(svg, x(e.t) - 3, y(e.high) - 6, t('c.good') + ' ' + money(e.high, H.ccy), 'end');
-    const ya = y(e.a), yb = y(e.b), sep = Math.abs(ya - yb) < 14 ? (ya < yb ? -7 : 7) : 0;
-    label(svg, x(e.t) - 3, ya - 6 + sep, t('fc.tech') + ' ' + money(e.a, H.ccy), 'end');
-    label(svg, x(e.t) - 3, yb + 14 - sep, t('fc.fund') + ' ' + money(e.b, H.ccy), 'end');
-    label(svg, x(e.t) - 3, y(e.low) + 14, t('c.bad') + ' ' + money(e.low, H.ccy), 'end');
-    if (target) {
-      svg.append('circle').attr('cx', x(e.t)).attr('cy', y(target)).attr('r', 5).style('fill', cssv('--panel')).style('stroke', cssv('--fg')).style('stroke-width', 1.5);
-      label(svg, x(e.t) - 9, y(target) + 4, t('c.target') + ' ' + money(target, 'USD'), 'end', 'muted');
+    const Hh = 360;
+    const xEnd = showProj ? proj[12].t : fut[fut.length - 1].t;
+    const F = frame(el, Hh, vals, (v) => nf(v, 0), [t0, xEnd], t('d.price'));
+    const { svg, x, y, m: mm, w: Wd } = F;
+    label(svg, mm.l - 4, 12, H.ccy === 'USD' ? t('u.usd') : H.ccy === 'EUR' ? t('u.eur') : H.ccy, 'end', 'muted');
+    const c0 = colorOf(0), cUp = cssv('--up'), cDn = cssv('--down');
+    // trend channel (last 6 months) and its continuation
+    const area = d3.area().x((c) => x(c.t)).y0((c) => y(c.lo)).y1((c) => y(c.hi));
+    svg.append('path').datum(chan).attr('d', area).style('fill', c0).style('fill-opacity', 0.07);
+    svg.append('path').datum(fut).attr('d', area).style('fill', c0).style('fill-opacity', 0.05);
+    for (const kk of ['lo', 'hi']) {
+      svg.append('path').datum(chan).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c[kk]))).style('fill', 'none').style('stroke', c0).style('stroke-opacity', 0.45).style('stroke-width', 1);
+      svg.append('path').datum(fut).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c[kk]))).style('fill', 'none').style('stroke', c0).style('stroke-opacity', 0.35).style('stroke-width', 1).style('stroke-dasharray', '2 4');
     }
+    svg.append('path').datum(fut).attr('d', d3.line().x((c) => x(c.t)).y((c) => y(c.mid))).style('fill', 'none').style('stroke', c0).style('stroke-width', 2.2).style('stroke-dasharray', '7 5');
+    const fe = fut[fut.length - 1];
+    if (!showProj) label(svg, x(fe.t) - 2, y(fe.mid) - 8, t('c.cont') + ' ~' + money(fe.mid, H.ccy), 'end');
+    // support and resistance
+    const xr = x.range();
+    for (const [kind, p] of levels) {
+      const col = kind === 'sup' ? cUp : cDn;
+      svg.append('line').attr('x1', xr[0]).attr('x2', xr[1]).attr('y1', y(p)).attr('y2', y(p)).style('stroke', col).style('stroke-width', 1.4).style('stroke-dasharray', '5 4');
+      label(svg, xr[0] + 4, y(p) + (kind === 'sup' ? 13 : -5), t('lg.' + kind) + ' ' + money(p, H.ccy), S.lang === 'fa' ? 'start' : 'start', kind === 'sup' ? 'up' : 'down');
+    }
+    if (showProj) {
+      svg.append('path').datum(proj).attr('d', d3.area().x((p) => x(p.t)).y0((p) => y(p.low)).y1((p) => y(p.high))).style('fill', c0).style('fill-opacity', 0.06);
+      for (const [k, ci] of [['a', 2], ['b', 1]]) svg.append('path').datum(proj).attr('d', d3.line().x((p) => x(p.t)).y((p) => y(p[k]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', 2).style('stroke-dasharray', '6 4');
+      const e = proj[12];
+      const ya = y(e.a), yb = y(e.b), sep = Math.abs(ya - yb) < 14 ? (ya < yb ? -7 : 7) : 0;
+      label(svg, x(e.t) - 3, ya - 6 + sep, t('fc.tech') + ' ' + money(e.a, H.ccy), 'end');
+      label(svg, x(e.t) - 3, yb + 14 - sep, t('fc.fund') + ' ' + money(e.b, H.ccy), 'end');
+      if (target) {
+        svg.append('circle').attr('cx', x(e.t)).attr('cy', y(target)).attr('r', 5).style('fill', cssv('--panel')).style('stroke', cssv('--fg')).style('stroke-width', 1.5);
+        label(svg, x(e.t) - 9, y(target) + 4, t('c.target') + ' ' + money(target, 'USD'), 'end', 'muted');
+      }
     }
     svg.append('line').attr('x1', x(last.t)).attr('x2', x(last.t)).attr('y1', mm.t - 4).attr('y2', Hh - mm.b).style('stroke', cssv('--ref')).style('stroke-dasharray', '3 3');
     label(svg, x(last.t), mm.t - 7, t('c.today'), 'middle', 'muted');
-    [['sma200', 2, 1.3], ['sma50', 1, 1.3], ['close', 0, 1.9]].forEach(([k, ci, w]) => svg.append('path').datum(rows)
+    [['sma200', 2, 1.3], ['sma50', 1, 1.3], ['close', 0, 2]].forEach(([k, ci, w]) => svg.append('path').datum(rows)
       .attr('d', d3.line().defined((r) => ok(r[k])).x((r) => x(r.t)).y((r) => y(r[k]))).style('fill', 'none').style('stroke', colorOf(ci)).style('stroke-width', w));
-    const hi = rows.find((r) => r.date === m.high.date);
-    if (hi) { svg.append('circle').attr('cx', x(hi.t)).attr('cy', y(hi.close)).attr('r', 3.5).style('fill', cssv('--fg')); label(svg, x(hi.t), y(hi.close) - 8, t('c.high') + ' ' + money(hi.close, H.ccy)); }
     svg.append('circle').attr('cx', x(last.t)).attr('cy', y(last.close)).attr('r', 4.5).style('fill', c0);
-    const below = ok(last.sma200) && last.close < last.sma200;
-    label(svg, x(last.t) - 7, y(last.close) + 17, t('c.last') + ' ' + money(last.close, H.ccy) + (below ? ' · ' + t('c.below200') : ''), 'end');
+    label(svg, x(last.t) - 7, y(last.close) + 17, t('c.last') + ' ' + money(last.close, H.ccy), 'end');
     const bh = d3.bisector((r) => r.t).center, bp = d3.bisector((p) => p.t).center;
     hover(el, F, (tt) => {
-      if (tt <= last.t || !S.proj) { const r = rows[bh(rows, tt)]; return r && { t: r.t, title: fdate(r.date), lines: [[t('lg.close'), money(r.close, H.ccy, 2)], [t('lg.sma50'), money(r.sma50, H.ccy, 2)], [t('lg.sma200'), money(r.sma200, H.ccy, 2)]] }; }
-      const p = proj[bp(proj, tt)];
-      return p && { t: p.t, title: fdate(p.date) + ' (' + t('c.approx') + ')', lines: [[t('c.good'), money(p.high, H.ccy)], [t('fc.tech'), money(p.a, H.ccy)], [t('fc.fund'), money(p.b, H.ccy)], [t('c.bad'), money(p.low, H.ccy)]] };
+      if (tt <= last.t) { const r = rows[bh(rows, tt)]; return r && { t: r.t, title: fdate(r.date), lines: [[t('lg.close'), money(r.close, H.ccy, 2)], [t('lg.sma50'), money(r.sma50, H.ccy, 2)], [t('lg.sma200'), money(r.sma200, H.ccy, 2)]] }; }
+      if (showProj) { const p = proj[bp(proj, tt)]; return p && { t: p.t, title: fdate(p.date) + ' (' + t('c.approx') + ')', lines: [[t('fc.tech'), money(p.a, H.ccy)], [t('fc.fund'), money(p.b, H.ccy)]] }; }
+      const c = fut[bp(fut, tt)]; return c && { t: c.t, title: t('c.approx'), lines: [[t('lg.cont'), money(c.mid, H.ccy)], [t('lg.chan'), money(c.lo, H.ccy) + ' – ' + money(c.hi, H.ccy)]] };
     });
   }
   function smallChart(el, m, kind) {
@@ -863,6 +1013,7 @@
     let view;
     S.redraw = null;
     if (hash.startsWith('#/h/')) view = detail(hash.slice(4));
+    else if (hash.startsWith('#/w/')) view = watchDetail(hash.slice(4));
     else if (hash === '#/about') view = about();
     else view = overview();
     app.replaceChildren(topbar(), view);
@@ -878,12 +1029,31 @@
     if (!S.key || Date.now() - lastLoad < 10 * 60 * 1000) return;
     try {
       const d = await loadData(S.key); lastLoad = Date.now();
-      if (!S.data || d.updated !== S.data.updated) { S.data = d; start(); }
+      if (!S.data || d.updated !== S.data.updated || d.live !== S.data.live) { S.data = d; start(); }
     } catch (e) { /* offline: keep what is shown */ }
   }
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshIfStale(); });
   window.addEventListener('pageshow', refreshIfStale);
   window.addEventListener('focus', refreshIfStale);
+  // pull down at the top of the page to refresh
+  const ptr = h('div', { class: 'ptr', 'aria-live': 'polite' });
+  document.body.append(ptr);
+  let pY = null, pD = 0, busy = false;
+  async function pullRefresh() {
+    if (!S.key || busy) return;
+    busy = true; ptr.textContent = t('pr.busy'); ptr.classList.add('on');
+    const keep = location.hash, sy = window.scrollY;
+    try { S.data = await loadData(S.key); lastLoad = Date.now(); compute(); route(); if (location.hash === keep) window.scrollTo(0, sy); ptr.textContent = t('pr.done') + ' · ' + fdatetime(S.data.live && S.data.live > S.data.updated ? S.data.live : S.data.updated); }
+    catch (e) { ptr.textContent = t('lk.offline'); }
+    setTimeout(() => { ptr.classList.remove('on'); ptr.style.height = ''; busy = false; }, 1600);
+  }
+  window.addEventListener('touchstart', (e) => { pY = window.scrollY <= 0 && S.data ? e.touches[0].clientY : null; pD = 0; }, { passive: true });
+  window.addEventListener('touchmove', (e) => {
+    if (pY == null || busy) return;
+    pD = e.touches[0].clientY - pY;
+    if (pD > 10) { ptr.classList.add('on'); ptr.style.height = Math.min(70, pD / 2) + 'px'; ptr.textContent = t(pD > 120 ? 'pr.release' : 'pr.pull'); }
+  }, { passive: true });
+  window.addEventListener('touchend', () => { if (pY != null && !busy) { if (pD > 120) pullRefresh(); else { ptr.classList.remove('on'); ptr.style.height = ''; } } pY = null; });
   window.addEventListener('hashchange', route);
   let rt = null;
   window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => S.redraw && S.redraw(), 150); });

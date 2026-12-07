@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '20 22 * * 1-5'   # weekdays after the US close: prices, euro quotes, EUR/USD, inbox
     - cron: '35 6 * * 6'      # Saturday morning: the same plus analyst data
+    - cron: '5,35 7-21 * * 1-5'  # every 30 minutes in market hours: live prices only
   workflow_dispatch:
     inputs:
       analysts:
@@ -38,6 +39,8 @@ jobs:
         env:
           DEPOT_PASS: ${{ secrets.DEPOT_PASS }}
           ANALYSTS: ${{ (github.event.schedule == '35 6 * * 6' || inputs.analysts) && 'true' || 'false' }}
+          MODE: ${{ github.event.schedule == '5,35 7-21 * * 1-5' && 'quotes' || 'full' }}
+          FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
         run: python3 tools/fetch.py
 
       - name: Commit
@@ -48,7 +51,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "nothing new"
           else
-            git commit --quiet -m "data update"
+            git commit --quiet -m "${{ github.event.schedule == '5,35 7-21 * * 1-5' && 'live prices' || 'data update' }}"
             git pull --quiet --rebase
             git push --quiet
           fi
