@@ -90,6 +90,55 @@ def yahoo_live(yf, sym):
         return None
 
 
+def num(x):
+    if x is None:
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    t = str(x).strip().replace('\u00a0', '').replace(' ', '')
+    if ',' in t:
+        t = t.replace('.', '').replace(',', '.')
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def tradegate(isin):
+    """Bid / ask / last on Tradegate, the exchange many neobrokers use. None if unavailable."""
+    for host in ('https://www.tradegatebsx.com', 'https://www.tradegate.de'):
+        try:
+            d = json.loads(http('%s/refresh.php?isin=%s' % (host, isin), timeout=15))
+            bid, ask, last = num(d.get('bid')), num(d.get('ask')), num(d.get('last'))
+            delta, close = num(d.get('delta')), num(d.get('close'))
+            if ok(bid) and bid > 0:
+                return {'bid': bid, 'ask': ask, 'last': last, 'delta': delta, 'close': close}
+        except Exception:
+            continue
+    return None
+
+
+def berlin_today():
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo('Europe/Berlin')).strftime('%Y-%m-%d')
+    except Exception:
+        return datetime.date.today().isoformat()
+
+
+def tradegate_quote(H, pc_hint=None):
+    """Euro value per share as a broker trading on Tradegate shows it: the bid price."""
+    if not H.get('isin'):
+        return None
+    tg = tradegate(H['isin'])
+    if not tg:
+        return None
+    pc = tg.get('close') if ok(tg.get('close')) else pc_hint
+    if not ok(pc) and ok(tg.get('delta')) and ok(tg.get('last')):
+        pc = tg['last'] / (1 + tg['delta'] / 100)
+    return {'p': round(tg['bid'], 6), 'pc': round(pc, 6) if ok(pc) else None, 'd': berlin_today(), 'src': 'tg', 'ask': tg.get('ask'), 'last': tg.get('last')}
+
+
 def analysts_update(yf, b, H):
     with quiet():
         return _analysts_update(yf, b, H)
@@ -195,18 +244,26 @@ def quotes_only():
     for H in b['holdings']:
         syms += [H['chart'], H.get('eur') or H['chart']]
     syms += [W['sym'] for W in b.get('watch', [])] + ['EURUSD=X']
-    q, n = {}, 0
+    q, n, tg_n = {}, 0, 0
     for sym in dict.fromkeys(syms):
         live = yahoo_live(yf, sym)
         if live:
             q[sym] = {'p': round(live['price'], 6), 'pc': round(live['prev'], 6), 'd': live['day']}
             n += 1
+    for H in b['holdings']:
+        sym = H.get('eur') or H['chart']
+        tq = tradegate_quote(H, (q.get(sym) or {}).get('pc'))
+        if tq:
+            if sym == H['chart']:
+                tq['d'] = (q.get(sym) or {}).get('d', tq['d'])
+            q[sym] = tq
+            tg_n += 1
     if not n:
         print(json.dumps({'live': 0}))
         return
     now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     json.dump(encrypt({'t': now, 'q': q}, pw), open(QUOTES, 'w'))
-    print(json.dumps({'live': n, 'of': len(dict.fromkeys(syms))}))
+    print(json.dumps({'live': n, 'of': len(dict.fromkeys(syms)), 'tradegate': tg_n}))
 
 
 def main():
@@ -311,8 +368,16 @@ def main():
         elif H.get('ccy') == 'USD' and len(fxs) >= 2 and len(b['series'].get(H['chart'], [])) >= 2:
             s = b['series'][H['chart']]
             quotes.append({'symbol': sym, 'price': s[-1][1] / fxs[-1][1], 'previousClose': s[-2][1] / fxs[-2][1], 'marketTime': s[-1][0] + 'T21:00:00Z'})
+    tg_n = 0
+    for H in b['holdings']:
+        sym = H.get('eur') or H['chart']
+        prev = next((x for x in quotes if x['symbol'] == sym), None)
+        tq = tradegate_quote(H, prev['previousClose'] if prev else None)
+        if tq:
+            quotes = [x for x in quotes if x['symbol'] != sym] + [{'symbol': sym, 'price': tq['p'], 'previousClose': tq['pc'], 'marketTime': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}]
+            tg_n += 1
     merge_quotes(b, quotes)
-    status['euro_quotes'] = {'direct': q_ok, 'total': len(quotes)}
+    status['euro_quotes'] = {'direct': q_ok, 'total': len(quotes), 'tradegate': tg_n}
     # 4. analyst data, Saturdays
     if os.environ.get('ANALYSTS', '').lower() == 'true' and yf:
         n = 0

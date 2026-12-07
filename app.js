@@ -308,6 +308,20 @@
     S.total.r1w = okw ? total / w1 - 1 : null;
     S.total.r1m = okm ? total / m1 - 1 : null;
     for (const H of D.holdings) S.calc[H.h].pos.weight = S.calc[H.h].pos.value / total;
+    // whole portfolio as one price line: today's shares valued in euros on each past day
+    const at = (sr, d) => { let lo = 0, hi = sr.length - 1, best = null; while (lo <= hi) { const k = (lo + hi) >> 1; if (sr[k][0] <= d) { best = sr[k][1]; lo = k + 1; } else hi = k - 1; } return best; };
+    const base = D.series[(D.holdings.find((H) => H.ccy === 'EUR') || D.holdings[0]).chart] || [];
+    const tot = [];
+    for (const [d] of base) {
+      let v = 0, okd = true;
+      for (const H of D.holdings) { const c = at(D.series[H.chart] || [], d); const fx = H.ccy === 'EUR' ? 1 : fxAt(d); if (!ok(c) || !ok(fx)) { okd = false; break; } v += H.shares * c / fx; }
+      if (okd) tot.push([d, v]);
+    }
+    if (tot.length > 60) {
+      const rows = indicators(tot), n = rows.length, L = rows[n - 1];
+      const year = rows.slice(-252); let hi = year[0]; for (const r of year) if (r.close > hi.close) hi = r;
+      S.totalTA = { rows, last: L, high: hi, ta: ta(rows), proj: null, ret1m: L.close / rows[Math.max(0, n - 22)].close - 1, ret1y: L.close / rows[Math.max(0, n - 253)].close - 1 };
+    } else S.totalTA = null;
     S.watch = (D.watch || []).map((W) => {
       const sr = D.series[W.sym];
       if (!sr || sr.length < 60) return { W, rows: null };
@@ -471,6 +485,7 @@
       h('p', null, t('ov.lead', { v: money(T.value, 'EUR', 0) }), ' ', chgMoney(T.pl), ' (', chg(plFrac), ')'),
       h('p', { class: 'small muted' }, t('ft.updated') + ': ' + fdatetime(D.live && D.live > D.updated ? D.live : D.updated) + (D.live && D.live > D.updated ? ' · ' + t('ov.live') : '')),
       h('p', { class: 'small muted pullhint' }, t('pr.hint')),
+      S.totalTA ? h('a', { class: 'btn ghost', href: '#/total', role: 'button' }, h('span', { class: 'varrow sm ' + vTone(S.totalTA.ta.verdict) }, vArrow(S.totalTA.ta.verdict)), ' ' + t('tot.open') + ' ', h('span', { class: 'flipx' }, '→')) : null,
       h('div', { class: 'kpis' },
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.invested')), h('div', { class: 'v' }, money(T.invested, 'EUR', 2))),
         h('div', { class: 'kpi' }, h('div', { class: 'l' }, t('ov.pl')), h('div', { class: 'v' }, chgMoney(T.pl), ' ', chg(plFrac))),
@@ -517,7 +532,21 @@
     const W = LT.world;
     const par = (a) => ({ drift: (Math.log(1 + mu) - a.vol * a.vol / 2) / 12, bm: a.beta * sm / Math.sqrt(12), id: Math.sqrt(Math.max(0, a.vol * a.vol - (a.beta * sm) ** 2)) / Math.sqrt(12) });
     const P = assets.map(par), PW = par(W);
-    const keep = { 120: [], 240: [] }, world = { 120: [], 240: [] }, band = Array.from({ length: 21 }, () => ({ k: [], w: [] }));
+    const HZ = [60, 120, 240];
+    const keep = {}, world = {}, netK = {}, netW = {}, taxK = {};
+    for (const z of HZ) { keep[z] = []; world[z] = []; netK[z] = []; netW[z] = []; taxK[z] = []; }
+    const isStock = D.holdings.map((H) => H.type === 'stock');
+    const basisS = D.holdings.reduce((a, H) => a + (H.type === 'stock' ? H.invested : 0), 0), basisE0 = D.holdings.reduce((a, H) => a + (H.type === 'stock' ? 0 : H.invested), 0);
+    const nPos = D.holdings.length + (monthly > 0 ? 1 : 0);
+    // German tax on selling everything in that year: 25 % + 5.5 % solidarity surcharge, 1,000 € allowance,
+    // equity ETFs 30 % tax-free (Teilfreistellung), stock losses only against stock gains; up to 0.90 € order fee per position.
+    const TAX = 0.26375, ALLOW = 1000, FEE = 0.9;
+    const taxOf = (stockV, etfV, etfBasis) => {
+      const sg = stockV - basisS, eg = 0.7 * (etfV - etfBasis);
+      let base = sg < 0 ? Math.max(0, eg) : eg < 0 ? Math.max(0, sg + eg) : sg + eg;
+      return Math.max(0, base - ALLOW) * TAX;
+    };
+    const band = Array.from({ length: 21 }, () => ({ k: [], w: [] }));
     const start = assets.reduce((s, a) => s + a.v0, 0);
     for (let n = 0; n < N; n++) {
       const v = assets.map((a) => a.v0);
@@ -527,13 +556,22 @@
         for (let i = 0; i < v.length; i++) v[i] *= Math.exp(P[i].drift + P[i].bm * zm + P[i].id * gauss());
         const gw = Math.exp(PW.drift + PW.bm * zm + PW.id * gauss());
         extra = extra * gw + monthly; wv = wv * gw + monthly;
-        if (mth % 12 === 0) { const tot = v.reduce((s, x) => s + x, 0) + extra; band[mth / 12].k.push(tot); band[mth / 12].w.push(wv); if (mth === 120 || mth === 240) { keep[mth].push(tot); world[mth].push(wv); } }
+        if (mth % 12 === 0) {
+          const tot = v.reduce((s, x) => s + x, 0) + extra; band[mth / 12].k.push(tot); band[mth / 12].w.push(wv);
+          if (HZ.includes(mth)) {
+            let sv = 0, ev = extra; v.forEach((x, i) => { if (isStock[i]) sv += x; else ev += x; });
+            const paidM = monthly * mth, tk = taxOf(sv, ev, basisE0 + paidM);
+            const tw = Math.max(0, 0.7 * (wv - (basisS + basisE0 + paidM)) - ALLOW) * TAX;
+            keep[mth].push(tot); world[mth].push(wv); netK[mth].push(tot - tk - nPos * FEE); netW[mth].push(wv - tw - FEE); taxK[mth].push(tk);
+          }
+        }
       }
     }
     const q = (a, p) => { const s = a.slice().sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
     const inv = (yrs) => S.total.invested + monthly * 12 * yrs;
     const out = { start, band: band.map((b, i) => (i === 0 ? { y: 0, k: [start, start, start], w: [start, start, start] } : { y: i, k: [q(b.k, 0.1), q(b.k, 0.5), q(b.k, 0.9)], w: [q(b.w, 0.1), q(b.w, 0.5), q(b.w, 0.9)] })) };
-    for (const mth of [120, 240]) out[mth] = { keep: [q(keep[mth], 0.1), q(keep[mth], 0.5), q(keep[mth], 0.9)], world: [q(world[mth], 0.1), q(world[mth], 0.5), q(world[mth], 0.9)],
+    const q3 = (a) => [q(a, 0.1), q(a, 0.5), q(a, 0.9)];
+    for (const mth of HZ) out[mth] = { keep: q3(keep[mth]), world: q3(world[mth]), netK: q3(netK[mth]), netW: q3(netW[mth]), taxMid: q(taxK[mth], 0.5),
       lossK: keep[mth].filter((x) => x < inv(mth / 12)).length / N, lossW: world[mth].filter((x) => x < inv(mth / 12)).length / N, paid: inv(mth / 12) };
     return out;
   }
@@ -545,14 +583,17 @@
     const btns = h('div', { class: 'ranges', role: 'group', 'aria-label': t('lt.monthly') }, opts.map((v) => h('button', { type: 'button', 'aria-pressed': S.monthly === v ? 'true' : 'false',
       onclick: (e) => { S.monthly = v; for (const b of btns.children) b.setAttribute('aria-pressed', b === e.currentTarget ? 'true' : 'false'); draw(); } }, v === 0 ? t('lt.none') : money(v))));
     const chartEl = h('div', { class: 'chart' });
-    box.append(h('div', { class: 'small' }, t('lt.monthly') + ':'), btns, body, chartEl, h('p', { class: 'small muted' }, t('lt.infl')));
+    box.append(h('div', { class: 'small' }, t('lt.monthly') + ':'), btns, body, chartEl, h('p', { class: 'small muted' }, t('lt.infl')), h('details', null, h('summary', null, t('lt.taxhow')), h('ul', { class: 'list small' }, ['lt.t1', 'lt.t2', 'lt.t3', 'lt.t4', 'lt.t5'].map((k) => h('li', null, t(k))))));
     const draw = () => {
       const R = simulate(S.monthly);
       const tr = (lab, a) => h('tr', null, h('td', null, lab), ...a.map((x) => h('td', { class: 'n' }, money(x))));
-      body.replaceChildren(...[120, 240].map((mth) => h('div', null,
+      const trb = (lab, a) => h('tr', { class: 'net' }, h('td', null, lab), ...a.map((x) => h('td', { class: 'n' }, h('b', null, money(x)))));
+      body.replaceChildren(...[60, 120, 240].map((mth) => h('div', null,
         h('h3', null, t('lt.years', { n: nf(mth / 12, 0) })),
         h('div', { class: 'scroll' }, h('table', null, h('thead', null, h('tr', null, h('th', null, ''), h('th', { class: 'n' }, t('lt.bad')), h('th', { class: 'n' }, t('lt.mid')), h('th', { class: 'n' }, t('lt.good')))),
-          h('tbody', null, tr(t('lt.keep'), R[mth].keep), tr(t('lt.world'), R[mth].world)))),
+          h('tbody', null, tr(t('lt.keep') + ' · ' + t('lt.pre'), R[mth].keep), trb(t('lt.keep') + ' · ' + t('lt.net'), R[mth].netK),
+            tr(t('lt.world') + ' · ' + t('lt.pre'), R[mth].world), trb(t('lt.world') + ' · ' + t('lt.net'), R[mth].netW)))),
+        h('p', { class: 'small' }, t('lt.taxmid', { v: money(R[mth].taxMid) })),
         h('p', { class: 'small' }, t('lt.paid', { n: nf(mth / 12, 0), v: money(R[mth].paid) }) + ' ' + t('lt.loss', { n: nf(mth / 12, 0), a: pct(R[mth].lossK * 100, 0), b: pct(R[mth].lossW * 100, 0) })))),
         R[240].keep[1] < R[240].world[1] ? h('p', { class: 'now' }, t('lt.lesson')) : null);
       fanChart(chartEl, R);
@@ -763,6 +804,23 @@
     view.append(glossary());
     view.append(footer());
     const drawAll = () => { priceChart(cc.el, H, m); if (rsiEl.isConnected && rsiEl.closest('details').open) smallChart(rsiEl, m, 'rsi'); if (ddEl.isConnected && ddEl.closest('details').open) smallChart(ddEl, m, 'dd'); };
+    requestAnimationFrame(drawAll);
+    S.redraw = drawAll;
+    return view;
+  }
+  function totalDetail() {
+    const w = S.totalTA;
+    if (!w) { location.hash = '#/'; return h('main'); }
+    const H = { h: 'total', ccy: 'EUR', type: 'total', name: t('tot.title') };
+    const view = h('main', { class: 'wrap' });
+    view.append(h('a', { class: 'btn ghost back', href: '#/', role: 'button' }, h('span', { class: 'flipx' }, '←'), ' ' + t('nav.back')));
+    view.append(h('h1', null, t('tot.title')));
+    view.append(h('p', { class: 'lead' }, h('b', null, money(S.total.value, 'EUR', 2)), ' · ', t('w.1m') + ' ', chg(w.ret1m), ' · ', t('w.1y') + ' ', chg(w.ret1y)));
+    view.append(verdictCard('EUR', w.ta));
+    const cc = chartCard(H, w, h('p', { class: 'small muted' }, t('tot.note')));
+    view.append(cc.box);
+    view.append(footer());
+    const drawAll = () => priceChart(cc.el, H, w);
     requestAnimationFrame(drawAll);
     S.redraw = drawAll;
     return view;
@@ -1014,6 +1072,7 @@
     S.redraw = null;
     if (hash.startsWith('#/h/')) view = detail(hash.slice(4));
     else if (hash.startsWith('#/w/')) view = watchDetail(hash.slice(4));
+    else if (hash === '#/total') view = totalDetail();
     else if (hash === '#/about') view = about();
     else view = overview();
     app.replaceChildren(topbar(), view);
