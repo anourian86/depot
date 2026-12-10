@@ -1,5 +1,5 @@
 {
- "last_run": "2026-12-09T23:30:46Z",
+ "last_run": "2026-12-10T23:41:05Z",
  "prices": {
   "ok": 3,
   "failed": 0,
@@ -18,7 +18,7 @@
   "tradegate": 3
  },
  "inbox": {
-  "merged": 0,
+  "merged": 1,
   "unreadable": 0
  },
  "result": "ok"
